@@ -53,6 +53,7 @@ from wayfinder_paths.core.flop.wire import (
     receipt_message,
     turn_ack_message,
 )
+from wayfinder_paths.core.flop.wire import channel_id as derive_channel_id
 
 CHAT_TURN_VERSION = "flop.chat-turn.v1"
 CHAT_ROLES = ("developer", "system", "user", "assistant", "tool")
@@ -86,7 +87,8 @@ class DirectSessionError(Exception):
     """The session failed after its channel was opened: FLOP may still be escrowed in
     `channel_id`. `recovery` is "refunded" or "force_settled" when this run got the
     escrow released or the verified work posted, and None when it could not. `refusal`
-    is the miner's HTTP refusal when that is what ended the session."""
+    is the miner's HTTP refusal when that is what ended the session. `acknowledged` says
+    whether the miner acknowledged the channel on chain (None when not known)."""
 
     def __init__(
         self,
@@ -95,11 +97,13 @@ class DirectSessionError(Exception):
         *,
         recovery: str | None = None,
         refusal: MinerRefusedError | None = None,
+        acknowledged: bool | None = None,
     ) -> None:
         super().__init__(f"{message} (channel {to_hex(channel_id)})")
         self.channel_id = channel_id
         self.recovery = recovery
         self.refusal = refusal
+        self.acknowledged = acknowledged
 
 
 class _ReconciliationUnknown(Exception):
@@ -408,6 +412,25 @@ class DirectSessionResult:
 
 
 @dataclass(frozen=True)
+class ChannelOpening:
+    """What `run_direct_session` reports about a channel it is opening, so the caller can
+    record it before anything else can fail.
+
+    It is reported twice: at "submitting", with the channel id derived from the open's
+    nonce, just before the open is broadcast; and at "included", with the id and ack
+    deadline from the open's event. A channel that is never included is simply never
+    seen on chain."""
+
+    channel_id: str
+    stage: Literal["submitting", "included"]
+    miner: str
+    model: str
+    escrow: int
+    ack_deadline: int | None = None
+    opened_block: int | None = None
+
+
+@dataclass(frozen=True)
 class _Settlement:
     kind: Literal["settled", "posted"]
     tx: str | None
@@ -482,6 +505,7 @@ class _DirectSession:
         self.ack_deadline: int | None = None
         self.verifier: ReceiptVerifier | None = None
         self.force_outcome_unknown = False
+        self.acknowledged = False
         self.recovery: str | None = None
         self.defer_price_refusal = defer_price_refusal
 
@@ -761,6 +785,7 @@ class _DirectSession:
         if "ack_deadline" in requested:
             self.ack_deadline = int(requested["ack_deadline"])
         opened = await self._wait_open()
+        self.acknowledged = True
         self._check_channel(opened)
         advertised = await self._check_miner(opened)
         verifier = self.verifier = ReceiptVerifier(
@@ -826,15 +851,19 @@ class _DirectSession:
                 "force settlement submission outcome unknown; inspect finalized "
                 "channel before recovery",
                 self.channel_id,
+                acknowledged=self.acknowledged,
             ) from cause
         if isinstance(cause, _ReconciliationUnknown):
             raise DirectSessionError(
                 "cooperative settlement outcome unknown; inspect finalized history "
                 "before recovery",
                 self.channel_id,
+                acknowledged=self.acknowledged,
             ) from cause
         if isinstance(cause, _TerminalOutcome):
-            raise DirectSessionError(str(cause), self.channel_id) from cause
+            raise DirectSessionError(
+                str(cause), self.channel_id, acknowledged=self.acknowledged
+            ) from cause
         refusal = cause if isinstance(cause, MinerRefusedError) else None
         if (
             self.defer_price_refusal
@@ -846,7 +875,10 @@ class _DirectSession:
             # the chain allows once the channel's lifetime is over. The caller has
             # asked to recover it later rather than wait here.
             raise DirectSessionError(
-                str(cause), self.channel_id, refusal=refusal
+                str(cause),
+                self.channel_id,
+                refusal=refusal,
+                acknowledged=self.acknowledged,
             ) from cause
         try:
             verifier = self.verifier
@@ -866,7 +898,9 @@ class _DirectSession:
                 await self._refund()
         except Exception as recovery_error:
             raise DirectSessionError(
-                "direct session failed; on-chain recovery failed", self.channel_id
+                "direct session failed; on-chain recovery failed",
+                self.channel_id,
+                acknowledged=self.acknowledged,
             ) from ExceptionGroup(
                 "session and recovery errors", [cause, recovery_error]
             )
@@ -875,6 +909,7 @@ class _DirectSession:
             self.channel_id,
             recovery=self.recovery,
             refusal=refusal,
+            acknowledged=self.acknowledged,
         ) from cause
 
 
@@ -893,6 +928,7 @@ async def run_direct_session(
     now_ms: Callable[[], int] = wall_clock_ms,
     transport: httpx.AsyncBaseTransport | None = None,
     defer_price_refusal: bool = False,
+    on_open: Callable[[ChannelOpening], None] | None = None,
 ) -> DirectSessionResult:
     """Run one chat turn (a prompt or a whole message history) on exactly the named
     miner, paid from `signer`'s account.
@@ -904,6 +940,11 @@ async def run_direct_session(
     refunded before this returns, which takes the channel's whole lifetime. With
     `defer_price_refusal` the error is raised at once with `recovery` None, and the
     caller must close the channel out later.
+
+    `on_open` is told about the channel before its open is broadcast and again once it
+    is included (see ChannelOpening), so a process that dies mid-session leaves a
+    record its escrow can be recovered from. An error from the first call stops the
+    session before anything is escrowed.
     """
     if (prompt is None) == (messages is None):
         raise ValueError("supply exactly one of prompt or messages")
@@ -930,6 +971,24 @@ async def run_direct_session(
         raise FlopChainError("invalid chain block time")
     base_per_turn = await chain.constant("ComputeChannel", "BasePerTurn")
     key = SessionKey.generate()
+    nonce = int.from_bytes(os.urandom(8), "big")
+    if on_open is not None:
+        on_open(
+            ChannelOpening(
+                channel_id=to_hex(
+                    derive_channel_id(
+                        chain.genesis_hash,
+                        signer.account_id,
+                        account_id_from_address(miner),
+                        nonce,
+                    )
+                ),
+                stage="submitting",
+                miner=miner,
+                model=model,
+                escrow=max_flop_raw,
+            )
+        )
 
     opened_by = await chain.submit(
         "ComputeChannel",
@@ -947,17 +1006,36 @@ async def run_direct_session(
                 "reattest_every": 1,
             },
             "escrow": max_flop_raw,
-            "nonce": int.from_bytes(os.urandom(8), "big"),
+            "nonce": nonce,
         },
         signer,
     )
     requested = opened_by.event("ComputeChannel", "ForceOpenRequested")
     if requested is None:
         raise FlopChainError("force_open emitted no ComputeChannel.ForceOpenRequested")
+    opened_id = from_hex(requested["channel_id"], 32)
+    if on_open is not None:
+        deadline = requested.get("ack_deadline")
+        try:
+            on_open(
+                ChannelOpening(
+                    channel_id=to_hex(opened_id),
+                    stage="included",
+                    miner=miner,
+                    model=model,
+                    escrow=max_flop_raw,
+                    ack_deadline=int(deadline) if deadline is not None else None,
+                    opened_block=opened_by.block_number,
+                )
+            )
+        except Exception:  # noqa: BLE001 - the "submitting" record already covers it
+            # The channel is open: the session must run (and settle or refund) whatever
+            # happened to the record.
+            pass
     session = _DirectSession(
         chain=chain,
         signer=signer,
-        channel_id=from_hex(requested["channel_id"], 32),
+        channel_id=opened_id,
         miner=miner,
         model=model,
         identity=identity,

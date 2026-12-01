@@ -83,6 +83,7 @@ from wayfinder_paths.mcp.tools.flop import (
     flop_faucet,
     flop_infer,
     flop_models,
+    flop_recover,
     flop_status,
     flop_subagent,
 )
@@ -311,6 +312,7 @@ def build_mcp(
         mcp.tool()(flop_faucet)
         mcp.tool()(flop_activity)
         mcp.tool()(flop_subagent)
+        mcp.tool()(flop_recover)
 
     return mcp
 

@@ -7,7 +7,7 @@ import httpx
 
 from wayfinder_paths.core.clients.FlopClient import FLOP_CLIENT
 from wayfinder_paths.core.config import get_flop_config
-from wayfinder_paths.core.flop import faucet, jobs, recovery, service, state
+from wayfinder_paths.core.flop import faucet, health, jobs, recovery, service, state
 from wayfinder_paths.core.flop.account import raw_to_flop
 from wayfinder_paths.core.flop.chain import FlopChainError
 from wayfinder_paths.core.flop.session import DirectSessionError
@@ -45,7 +45,9 @@ def _failure(exc: Exception) -> dict[str, Any]:
             {
                 "channel_id": "0x" + exc.channel_id.hex(),
                 "recovery": exc.recovery,
-                "note": "any escrow still locked is recovered by the flop-faucet job",
+                "note": "any escrow still locked is reclaimed automatically once the "
+                "channel expires (on the next flop_infer, by the hourly flop-faucet "
+                "job, or now with flop_recover); flop_status shows when",
             },
         )
     if isinstance(exc, FlopChainError):
@@ -82,6 +84,11 @@ async def flop_status() -> dict:
     FLOP is a separate network for AI inference; this account is on FLOP Testnet, whose
     FLOP has no value. `connected: false` means no FLOP account exists yet; call
     flop_connect.
+
+    `locked_escrow` is FLOP sitting in channels earlier sessions left open, with when
+    each comes back (it is reclaimed automatically; flop_recover does it now).
+    `miner_health` counts how miners have served this box and lists the ones passed
+    over while cooling down after a failed session.
     """
     try:
         account = await FLOP_CLIENT.get_account()
@@ -92,10 +99,12 @@ async def flop_status() -> dict:
     address = account["flop_address"]
     chain = service.chain_for(account)
     try:
-        balance = await chain.balance(address)
-    except (FlopChainError, OSError) as exc:
-        balance = None
-        balance_error = str(exc)
+        try:
+            balance = await chain.balance(address)
+        except (FlopChainError, OSError) as exc:
+            balance = None
+            balance_error = str(exc)
+        locked = await recovery.describe_channels(chain)
     finally:
         chain.close()
     config = get_flop_config()
@@ -123,7 +132,54 @@ async def flop_status() -> dict:
             # account was connected still gets its faucet job.
             "faucet_job": jobs.ensure_faucet_job(),
             "pending_channels": len(recovery.pending_channels()),
+            "locked_escrow": locked,
+            "miner_health": health.summary(),
         }
+    )
+
+
+@catch_errors
+async def flop_recover() -> dict:
+    """Reclaim FLOP escrow left in channels that earlier sessions did not close.
+
+    A session normally settles or refunds its channel before it returns. When it could
+    not (the miner never acknowledged, the process stopped mid-session, a forced
+    settlement is in its challenge window), the escrow comes back only once the chain
+    allows: after the channel's lifetime (about two minutes) or challenge window. This
+    runs that recovery now; it also runs on each flop_infer and in the hourly job.
+    Each channel's `message` says what happened: what was reclaimed, or the block (and
+    roughly how long) it waits for.
+    """
+    try:
+        account = await service.connected_account()
+    except Exception as exc:  # noqa: BLE001
+        return _failure(exc)
+    chain = service.chain_for(account)
+    try:
+        outcomes = await recovery.recover_channels(chain, service.signer_for(account))
+    except Exception as exc:  # noqa: BLE001
+        return _failure(exc)
+    finally:
+        chain.close()
+    remaining = recovery.pending_channels()
+    return ok(
+        {
+            "channels": outcomes,
+            "still_pending": len(remaining),
+            "summary": _recovery_summary(outcomes, len(remaining)),
+        }
+    )
+
+
+def _recovery_summary(outcomes: list[dict[str, Any]], remaining: int) -> str:
+    if not outcomes:
+        return (
+            "Another recovery is running right now; try again shortly."
+            if remaining
+            else "No channel is waiting for recovery."
+        )
+    return " ".join(
+        f"{o['channel_id'][:10]}…: {o.get('message') or o['outcome']}" for o in outcomes
     )
 
 
@@ -215,11 +271,14 @@ async def flop_infer(
 
     Opens a compute channel from the user's own FLOP account with a miner, verifies the
     miner's signed receipt and settles. Miners come from system.flop.miners when that is
-    set, otherwise from Wayfinder's list of FLOP Testnet miners (the first that fits
-    unless `miner` names one); with neither this returns flop_no_miner_endpoint. Each
-    call escrows at least the miner's minimum, within the caps. Without `model` it uses
-    the strongest model Testnet serves (see flop_models), or a listed miner's own model
-    when no listed miner serves that one.
+    set, otherwise from Wayfinder's list of FLOP Testnet miners (unless `miner` names
+    one, miners that recently served this box come first and miners cooling down after
+    a failed session are skipped); with neither this returns flop_no_miner_endpoint.
+    Each call escrows at least the miner's minimum, within the caps. A session is only
+    opened with the model a miner says it serves: without `model`, a miner serving the
+    strongest Testnet model (see flop_models) is preferred, else a miner's own model; a
+    miner that says no model is used only when `model` is given. Escrow left by an
+    earlier failed session is reclaimed first when due.
 
     Spend is capped per call and per day (see flop_status). Use this for real work the
     user or task needs; do not loop it to generate activity.

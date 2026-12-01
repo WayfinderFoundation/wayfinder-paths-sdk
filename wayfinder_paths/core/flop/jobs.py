@@ -14,7 +14,7 @@ import httpx
 
 from wayfinder_paths.core.clients.FlopClient import FLOP_CLIENT
 from wayfinder_paths.core.clients.NotifyClient import NOTIFY_CLIENT
-from wayfinder_paths.core.flop import faucet, recovery, service, state
+from wayfinder_paths.core.flop import faucet, health, recovery, service, state
 from wayfinder_paths.core.flop.account import RAW_PER_FLOP
 from wayfinder_paths.core.flop.chain import FlopChain
 from wayfinder_paths.mcp.state.runs import runs_root
@@ -52,6 +52,10 @@ SPEND_STOPS = {
     "flop_daily_cap_reached": "daily_cap_reached",
     "flop_no_miner_endpoint": "no_miner",
     "flop_no_miner_for_model": "no_miner",
+    # The job never names a model, so a miner that does not say which it serves is
+    # never used: a session for a model it does not serve locks the escrow.
+    "flop_miner_model_unknown": "no_miner_with_known_model",
+    "flop_miners_cooling_down": "miners_cooling_down",
     "flop_miner_minimum_above_cap": "balance_below_miner_minimum",
     "flop_no_ready_miner": "no_ready_miner",
 }
@@ -90,6 +94,8 @@ async def collect_faucet_grant() -> dict[str, Any]:
     }
     chain = service.chain_for(account)
     try:
+        # Escrow left in channels by earlier sessions (including ones whose process was
+        # killed mid-session) comes back before anything new is spent.
         if recovery.pending_channels():
             outcome["recovered_channels"] = await recovery.recover_channels(
                 chain, signer
@@ -130,7 +136,9 @@ async def spend_testnet_grant(
     inference, so each run buys small turns, each escrowing as much as the per-call cap
     and the balance allow, until the balance is below what any miner takes, the daily
     cap is reached, MAX_SPEND_SESSIONS_PER_RUN sessions ran, SPEND_RUN_SECONDS passed,
-    or sessions failed MAX_SPEND_FAILURES_IN_A_ROW times in a row.
+    or sessions failed MAX_SPEND_FAILURES_IN_A_ROW times in a row. A miner whose session
+    failed is passed over for a cooldown (see health), so the next session goes to
+    another; the outcome lists the miners passed over for that reason.
     """
     if not inference_open(supply):
         return {"spent": False, "reason": "testnet_inference_not_open"}
@@ -197,6 +205,9 @@ async def spend_testnet_grant(
     }
     if failures:
         outcome["failures"] = failures
+    cooling = health.summary()["cooling_down"]
+    if cooling:
+        outcome["skipped_for_health"] = cooling
     return outcome
 
 
