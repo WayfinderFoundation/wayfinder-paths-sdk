@@ -238,7 +238,8 @@ def get_flop_config() -> dict[str, Any]:
     """FLOP settings from ``system.flop`` (env fallback).
 
     ``miners`` maps a miner's FLOP address to the HTTPS endpoint it serves direct sessions
-    on. FLOP Testnet has no hosted gateway, so without one there is no inference.
+    on. When set, inference uses only these miners; otherwise it uses the miners Wayfinder
+    lists. The default caps match the per-call and daily caps Wayfinder signs for.
     """
     flop = CONFIG.get("system", {}).get("flop", {})
     miners = dict(flop.get("miners") or {})
@@ -249,8 +250,8 @@ def get_flop_config() -> dict[str, Any]:
     return {
         "rpc_url": flop.get("rpc_url") or os.environ.get("FLOP_RPC_URL"),
         "miners": miners,
-        "per_call_flop": str(flop.get("per_call_flop") or "1"),
-        "daily_flop": str(flop.get("daily_flop") or "10"),
+        "per_call_flop": str(flop.get("per_call_flop") or "5"),
+        "daily_flop": str(flop.get("daily_flop") or "50"),
     }
 
 

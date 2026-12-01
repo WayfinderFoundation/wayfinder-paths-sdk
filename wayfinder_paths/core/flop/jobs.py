@@ -1,11 +1,12 @@
 """The recurring job for this box's FLOP account: faucet grant, escrow recovery and, on
-testnet, the daily spend that keeps the grant coming."""
+testnet, spending the balance on inference so the grants keep coming."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +14,9 @@ import httpx
 
 from wayfinder_paths.core.clients.FlopClient import FLOP_CLIENT
 from wayfinder_paths.core.clients.NotifyClient import NOTIFY_CLIENT
-from wayfinder_paths.core.config import get_flop_config
 from wayfinder_paths.core.flop import faucet, recovery, service, state
 from wayfinder_paths.core.flop.account import RAW_PER_FLOP
-from wayfinder_paths.core.flop.chain import FlopChain, FlopChainError
-from wayfinder_paths.core.flop.miner import endpoint_answers
-from wayfinder_paths.core.flop.networks import FlopNetwork
+from wayfinder_paths.core.flop.chain import FlopChain
 from wayfinder_paths.mcp.state.runs import runs_root
 from wayfinder_paths.runner.client import RunnerControlClient
 from wayfinder_paths.runner.constants import JOB_TYPE_SCRIPT
@@ -26,24 +24,42 @@ from wayfinder_paths.runner.paths import find_repo_root, get_runner_paths
 
 FAUCET_JOB_NAME = "flop-faucet"
 FAUCET_SCRIPT_NAME = "flop_faucet.py"
-# The faucet allows one grant a day. Checking every six hours costs nothing when no
-# grant is due (the check is local) and picks the grant up soon after it becomes due.
-FAUCET_CHECK_INTERVAL_SECONDS = 6 * 3600
+# The faucet itself is asked only when a grant is due (that check is local), so running
+# hourly costs nothing extra there and spends a new grant soon after it arrives.
+FAUCET_CHECK_INTERVAL_SECONDS = 3600
+# A run may hold several sessions, each of which can wait minutes on a miner's close; the
+# runner's own default timeout would kill a run mid-session.
+FAUCET_JOB_TIMEOUT_SECONDS = 50 * 60
 SESSION_WARNING_SECONDS = 24 * 3600
 LOW_BALANCE_RAW = RAW_PER_FLOP
 LOW_BALANCE_NOTICE_SECONDS = 3 * 24 * 3600
-SPEND_INTERVAL_SECONDS = 24 * 3600
-# Keep enough for the transactions a session needs (open, settle) and a recovery.
-SPEND_FLOOR_RAW = RAW_PER_FLOP // 2
-DAILY_SPEND_MAX_TOKENS = 192
-DAILY_SPEND_PROMPT = (
-    "In three short bullet points, give one practical tip each for writing clear "
-    "commit messages, naming functions, and structuring a README."
+# Never spent: it pays the fees of opening and closing channels and of recovering one.
+SPEND_RESERVE_RAW = 3 * RAW_PER_FLOP // 10
+MAX_SPEND_SESSIONS_PER_RUN = 5
+MAX_SPEND_FAILURES_IN_A_ROW = 2
+# No new session starts after this much of a run, so a run ends well inside its timeout.
+SPEND_RUN_SECONDS = 15 * 60
+SPEND_MAX_TOKENS = 64
+SPEND_PROMPTS = (
+    "Name three prime numbers.",
+    "Give one synonym for the word 'quick'.",
+    "What is 12 times 7? Answer with the number only.",
+    "Name the three primary colors of light.",
+    "Spell the word 'planet' backwards.",
 )
+# Not session failures: nothing on chain was tried, and trying again will not help.
+SPEND_STOPS = {
+    "flop_daily_cap_reached": "daily_cap_reached",
+    "flop_no_miner_endpoint": "no_miner",
+    "flop_no_miner_for_model": "no_miner",
+    "flop_miner_minimum_above_cap": "balance_below_miner_minimum",
+    "flop_no_ready_miner": "no_ready_miner",
+}
 
 _FAUCET_SCRIPT = '''"""Collects the daily FLOP faucet grant for this box's FLOP account, closes out any
 compute channel a session left open so its escrow comes back, and on FLOP testnet spends
-part of the grant on one inference a day once miners are live.
+the balance above a small reserve on inference, since the faucet sends the next grant
+only after the last one is spent.
 
 Written and scheduled by the Wayfinder SDK (job "flop-faucet"). Delete the job with
 `wayfinder runner delete flop-faucet` to stop it.
@@ -82,7 +98,10 @@ async def collect_faucet_grant() -> dict[str, Any]:
         supply = await chain.inference_supply()
         outcome["testnet_miners"], outcome["testnet_models"] = supply
         outcome["spend"] = await spend_testnet_grant(
-            balance_raw, supply, chain=chain, network=network
+            balance_raw,
+            supply,
+            chain=chain,
+            address=account["flop_address"],
         )
     finally:
         chain.close()
@@ -97,77 +116,83 @@ def inference_open(supply: tuple[int, int] | None) -> bool:
     return supply is not None and supply[0] > 0 and supply[1] > 0
 
 
-async def _spend_target(
-    chain: FlopChain, network: FlopNetwork
-) -> tuple[tuple[str, str] | None, dict[str, str]]:
-    """The first configured miner that can take today's spend, checked without escrowing.
-
-    A miner qualifies when it is an active miner on this network, the spend model is a
-    verified registry entry here, and its session endpoint answers. Returns the miner
-    (address, endpoint) or None, and why each miner that was passed over was skipped.
-    """
-    skipped: dict[str, str] = {}
-    try:
-        await chain.resolve_model_identity(network.default_model)
-    except FlopChainError:
-        return None, {"*": "spend_model_not_registered"}
-    for miner, endpoint in get_flop_config()["miners"].items():
-        if not endpoint.startswith("https://"):
-            skipped[miner] = "endpoint_not_https"
-        elif not await chain.miner_is_active(miner):
-            skipped[miner] = "miner_not_active"
-        elif not await endpoint_answers(endpoint):
-            skipped[miner] = "miner_unreachable"
-        else:
-            return (miner, endpoint), skipped
-    return None, skipped
-
-
 async def spend_testnet_grant(
     balance_raw: int,
     supply: tuple[int, int],
     *,
     chain: FlopChain,
-    network: FlopNetwork,
-    now: float | None = None,
+    address: str,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """Spend part of the testnet grant on one direct session, at most once a day.
+    """Spend the testnet balance above SPEND_RESERVE_RAW on inference.
 
-    The testnet faucet gives the next grant only after the last one has been spent on
-    inference, so once testnet sells inference the job buys one small turn a day from a
-    configured miner that it has checked can serve it. The amount is the box's per-call cap
-    at most.
+    The testnet faucet sends the next grant only after the last one has been spent on
+    inference, so each run buys small turns, each escrowing as much as the per-call cap
+    and the balance allow, until the balance is below what any miner takes, the daily
+    cap is reached, MAX_SPEND_SESSIONS_PER_RUN sessions ran, SPEND_RUN_SECONDS passed,
+    or sessions failed MAX_SPEND_FAILURES_IN_A_ROW times in a row.
     """
-    current = int(now if now is not None else time.time())
     if not inference_open(supply):
         return {"spent": False, "reason": "testnet_inference_not_open"}
-    if not get_flop_config()["miners"]:
-        return {"spent": False, "reason": "no_miner_endpoint"}
-    if balance_raw < SPEND_FLOOR_RAW:
-        return {"spent": False, "reason": "balance_below_floor"}
-    if current - state.last_spend_at() < SPEND_INTERVAL_SECONDS:
-        return {"spent": False, "reason": "spent_recently"}
-    try:
-        target, skipped = await _spend_target(chain, network)
-    except Exception as exc:  # noqa: BLE001 - reported, checked again next run
-        return {"spent": False, "reason": "miner_check_failed", "error": str(exc)[:200]}
-    if target is None:
-        return {"spent": False, "reason": "no_ready_miner", "skipped": skipped}
-    try:
-        result = await service.infer(
-            [{"role": "user", "content": DAILY_SPEND_PROMPT}],
-            model=network.default_model,
-            miner=target[0],
-            max_tokens=DAILY_SPEND_MAX_TOKENS,
-        )
-    except Exception as exc:  # noqa: BLE001 - reported, retried next run
-        return {"spent": False, "reason": type(exc).__name__, "error": str(exc)[:200]}
-    return {
-        "spent": True,
-        "cost_flop": result.cost_flop,
-        "channel_id": result.channel_id,
-        "miner": result.miner,
+    started = clock()
+    sessions: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    failed_in_a_row = 0
+    reason = "max_sessions"
+    for turn in range(MAX_SPEND_SESSIONS_PER_RUN):
+        if turn and clock() - started >= SPEND_RUN_SECONDS:
+            reason = "run_time_used"
+            break
+        budget_raw = balance_raw - SPEND_RESERVE_RAW
+        if budget_raw <= 0:
+            reason = "balance_at_reserve"
+            break
+        prompt = SPEND_PROMPTS[(len(sessions) + len(failures)) % len(SPEND_PROMPTS)]
+        try:
+            result = await service.infer(
+                [{"role": "user", "content": prompt}],
+                max_tokens=SPEND_MAX_TOKENS,
+                offer_raw=budget_raw,
+                require_ready=True,
+            )
+        except service.FlopError as exc:
+            if exc.code in SPEND_STOPS:
+                reason = SPEND_STOPS[exc.code]
+                break
+            failure: dict[str, Any] = {"reason": exc.code, "error": str(exc)[:200]}
+        except Exception as exc:  # noqa: BLE001 - reported, tried again next run
+            failure = {"reason": type(exc).__name__, "error": str(exc)[:200]}
+        else:
+            failure = {}
+            failed_in_a_row = 0
+            sessions.append(
+                {
+                    "cost_flop": result.cost_flop,
+                    "channel_id": result.channel_id,
+                    "miner": result.miner,
+                    "model": result.model,
+                }
+            )
+        if failure:
+            failures.append(failure)
+            failed_in_a_row += 1
+            if failed_in_a_row >= MAX_SPEND_FAILURES_IN_A_ROW:
+                reason = "repeated_failures"
+                break
+        # Read again: a failed session may also have left escrow locked in its channel.
+        try:
+            balance_raw = (await chain.balance(address)).free
+        except Exception:  # noqa: BLE001 - nothing more is spent without a balance
+            reason = "balance_unreadable"
+            break
+    outcome: dict[str, Any] = {
+        "spent": bool(sessions),
+        "reason": reason,
+        "sessions": sessions,
     }
+    if failures:
+        outcome["failures"] = failures
+    return outcome
 
 
 async def send_due_notices(
@@ -189,8 +214,9 @@ async def send_due_notices(
                 "testnet_inference",
                 current,
                 "Your agent is buying FLOP inference",
-                "It bought its first inference on FLOP Testnet with its test FLOP. It "
-                "spends a small amount once a day so the faucet keeps sending grants.",
+                "It bought its first inference on FLOP Testnet with its test FLOP. The "
+                "faucet sends the next grant only after the last one is spent, so it "
+                "spends new grants on inference as they arrive.",
             )
         )
     expires_at = account.get("session_expires_at")
@@ -208,9 +234,11 @@ async def send_due_notices(
                 "cannot sign for its FLOP account.",
             )
         )
+    # A balance this box spent down itself is expected, not something to act on.
     if (
         balance_raw < LOW_BALANCE_RAW
         and current - int(sent.get("low_balance") or 0) > LOW_BALANCE_NOTICE_SECONDS
+        and current - state.last_spend_at() > LOW_BALANCE_NOTICE_SECONDS
     ):
         due.append(
             (
@@ -247,7 +275,11 @@ def write_faucet_script() -> Path:
 
 
 def ensure_faucet_job() -> dict[str, Any]:
-    """Schedule the faucet job with the runner daemon; safe to call repeatedly."""
+    """Schedule the faucet job with the runner daemon; safe to call repeatedly.
+
+    A job scheduled by an earlier version, on another interval or timeout, is moved to
+    the current ones.
+    """
     script = write_faucet_script()
     paths = get_runner_paths(repo_root=find_repo_root())
     if not paths.sock_path.exists():
@@ -256,12 +288,18 @@ def ensure_faucet_job() -> dict[str, Any]:
             "reason": "runner_not_running",
             "hint": "start it with: wayfinder runner start",
         }
-    response = RunnerControlClient(sock_path=paths.sock_path).call(
+    client = RunnerControlClient(sock_path=paths.sock_path)
+    payload = {
+        "script_path": str(script),
+        "args": [],
+        "timeout_seconds": FAUCET_JOB_TIMEOUT_SECONDS,
+    }
+    response = client.call(
         "add_job",
         {
             "name": FAUCET_JOB_NAME,
             "type": JOB_TYPE_SCRIPT,
-            "payload": {"script_path": str(script), "args": []},
+            "payload": payload,
             "interval_seconds": FAUCET_CHECK_INTERVAL_SECONDS,
         },
     )
@@ -269,5 +307,39 @@ def ensure_faucet_job() -> dict[str, Any]:
         return {"scheduled": True, "created": True, "job": FAUCET_JOB_NAME}
     error = str(response.get("error") or "")
     if "UNIQUE" in error or "exists" in error.lower():
-        return {"scheduled": True, "created": False, "job": FAUCET_JOB_NAME}
+        return {
+            "scheduled": True,
+            "created": False,
+            "job": FAUCET_JOB_NAME,
+            **_reschedule_if_stale(client, payload),
+        }
     return {"scheduled": False, "reason": "runner_error", "error": error}
+
+
+def _reschedule_if_stale(
+    client: RunnerControlClient, payload: dict[str, Any]
+) -> dict[str, Any]:
+    status = client.call("status", {})
+    listed = (status.get("result") or {}).get("jobs") if status.get("ok") else None
+    jobs = listed if isinstance(listed, list) else []
+    current = next((j for j in jobs if j.get("name") == FAUCET_JOB_NAME), None)
+    if current is None:
+        return {}
+    if current.get("interval_seconds") == FAUCET_CHECK_INTERVAL_SECONDS and (
+        (current.get("payload") or {}).get("timeout_seconds")
+        == FAUCET_JOB_TIMEOUT_SECONDS
+    ):
+        return {}
+    # Keep whatever else the runner stored with the job (such as its notify binding).
+    updated = {**(current.get("payload") or {}), **payload}
+    response = client.call(
+        "update_job",
+        {
+            "name": FAUCET_JOB_NAME,
+            "payload": updated,
+            "interval_seconds": FAUCET_CHECK_INTERVAL_SECONDS,
+        },
+    )
+    if response.get("ok"):
+        return {"rescheduled": True}
+    return {"rescheduled": False, "error": str(response.get("error") or "")}

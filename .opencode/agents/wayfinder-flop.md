@@ -29,7 +29,7 @@ They are small, have short context windows and no tools. They are suited to summ
 
 ## How to work
 
-1. Call `wayfinder_flop_status` once. If no account is connected, or no miner is configured (`direct_miners_configured` is 0), stop and report that; you cannot fix either.
+1. Call `wayfinder_flop_status` once. If no account is connected, stop and report that; you cannot fix it. Miners come from `system.flop.miners` or, when none is configured, from Wayfinder's miner list.
 2. Call `wayfinder_flop_models` if you need to pick a model. Without one, calls use the default it marks.
 3. Split the job into self-contained pieces that each fit one prompt. Put every fact a piece needs into its prompt; the model remembers nothing between calls.
 4. Run each piece with `wayfinder_flop_infer`, or `wayfinder_flop_subagent` when a draft-and-review pass is worth the extra call.

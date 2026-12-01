@@ -17,14 +17,13 @@ class FlopNetwork:
     genesis_hash: str
     rpc_url: str
     faucet_url: str
-    # The strongest model this network serves: what inference uses when no model is named,
-    # and what the daily job buys its turn of (it checks the model is a verified registry
-    # entry here before it escrows anything).
+    # The strongest model this network serves: what inference uses when no model is named
+    # and some available miner serves it.
     default_model: str
 
 
 # Opened 24 November 2026. It has no hosted inference gateway: inference is a direct
-# session with a miner.
+# session with a miner from system.flop.miners or from Wayfinder's miner list.
 TESTNET = FlopNetwork(
     name="testnet",
     genesis_hash="0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800",

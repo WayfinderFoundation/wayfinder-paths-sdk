@@ -8,8 +8,9 @@ import httpx
 import pytest
 
 from wayfinder_paths.core import config
-from wayfinder_paths.core.flop import faucet, jobs, recovery, service, state
+from wayfinder_paths.core.flop import faucet, jobs, miner_list, recovery, service, state
 from wayfinder_paths.core.flop.chain import Channel, ChannelView, FlopChainError
+from wayfinder_paths.core.flop.miner import MinerRefusedError
 from wayfinder_paths.core.flop.networks import TESTNET
 from wayfinder_paths.core.flop.session import DirectSessionError
 from wayfinder_paths.mcp.tools import flop as tools
@@ -26,7 +27,11 @@ ACCOUNT = {
     "limits": {"per_call": "5", "daily": "50"},
 }
 MINER = "5H1qRPoPZAL4wa6VAdcFnzwCUKVEoaMD7UtrW3R9pDBjpsNG"
+OTHER_MINER = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty"
+THIRD_MINER = "5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y"
+FOURTH_MINER = "5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy"
 CHANNEL = "0x" + "ab" * 32
+FLOP = 10**18
 
 
 @pytest.fixture(autouse=True)
@@ -35,6 +40,9 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "CONFIG", {"system": {"flop": {}}})
     monkeypatch.setattr(
         service.FLOP_CLIENT, "get_account", AsyncMock(return_value=ACCOUNT)
+    )
+    monkeypatch.setattr(
+        service.FLOP_CLIENT, "get_miners", AsyncMock(return_value={"miners": []})
     )
 
 
@@ -73,11 +81,11 @@ def _fake_chain(monkeypatch, **methods):
 # ---- inference routing and caps -----------------------------------------------------
 
 
-def test_inference_without_a_miner_says_testnet_has_no_gateway():
+def test_inference_without_any_miner_says_where_miners_come_from():
     result = asyncio.run(tools.flop_infer("ping"))
     assert result["ok"] is False
     assert result["error"]["code"] == "flop_no_miner_endpoint"
-    assert "no inference gateway" in result["error"]["message"]
+    assert "Wayfinder's miner list" in result["error"]["message"]
 
 
 def test_infer_opens_a_channel_from_the_own_account_when_a_miner_is_configured(
@@ -364,6 +372,7 @@ def test_faucet_job_writes_its_script_and_registers_with_the_runner(
         jobs, "get_runner_paths", lambda repo_root: SimpleNamespace(sock_path=sock)
     )
     calls = []
+    jobs_table: dict[str, dict] = {}
 
     class Client:
         def __init__(self, sock_path):
@@ -371,11 +380,17 @@ def test_faucet_job_writes_its_script_and_registers_with_the_runner(
 
         def call(self, method, params):
             calls.append((method, params))
-            return (
-                {"ok": True}
-                if len(calls) == 1
-                else {"ok": False, "error": "UNIQUE constraint failed: job_defs.name"}
-            )
+            if method == "add_job":
+                if params["name"] in jobs_table:
+                    return {"ok": False, "error": "UNIQUE constraint failed"}
+                jobs_table[params["name"]] = dict(params)
+                return {"ok": True}
+            if method == "status":
+                return {"ok": True, "result": {"jobs": list(jobs_table.values())}}
+            if method == "update_job":
+                jobs_table[params["name"]].update(params)
+                return {"ok": True}
+            raise AssertionError(method)
 
     monkeypatch.setattr(jobs, "RunnerControlClient", Client)
     assert jobs.ensure_faucet_job() == {
@@ -392,9 +407,52 @@ def test_faucet_job_writes_its_script_and_registers_with_the_runner(
     assert "run_faucet_job()" in script.read_text()
     method, params = calls[0]
     assert method == "add_job" and params["type"] == "script"
-    assert params["interval_seconds"] == 6 * 3600
+    # Hourly, so a new grant is spent soon after it arrives; the faucet itself is asked
+    # only when a grant is due.
+    assert params["interval_seconds"] == 3600
     assert params["payload"]["script_path"] == str(script)
+    assert params["payload"]["timeout_seconds"] == 50 * 60
+    assert [m for m, _ in calls] == ["add_job", "add_job", "status"]
     compile(script.read_text(), str(script), "exec")
+
+
+def test_a_faucet_job_from_an_earlier_version_is_moved_to_the_hourly_schedule(
+    tmp_path, monkeypatch
+):
+    sock = tmp_path / "runner.sock"
+    sock.touch()
+    monkeypatch.setattr(jobs, "runs_root", lambda: tmp_path / "runs")
+    monkeypatch.setattr(jobs, "find_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        jobs, "get_runner_paths", lambda repo_root: SimpleNamespace(sock_path=sock)
+    )
+    old = {
+        "name": "flop-faucet",
+        "interval_seconds": 6 * 3600,
+        "payload": {"script_path": "old", "args": [], "notify_session_id": "s1"},
+    }
+    calls = []
+
+    class Client:
+        def __init__(self, sock_path):
+            pass
+
+        def call(self, method, params):
+            calls.append((method, params))
+            if method == "add_job":
+                return {"ok": False, "error": "UNIQUE constraint failed"}
+            if method == "status":
+                return {"ok": True, "result": {"jobs": [old]}}
+            return {"ok": True}
+
+    monkeypatch.setattr(jobs, "RunnerControlClient", Client)
+    assert jobs.ensure_faucet_job()["rescheduled"] is True
+    method, params = calls[-1]
+    assert method == "update_job"
+    assert params["interval_seconds"] == 3600
+    assert params["payload"]["timeout_seconds"] == 50 * 60
+    assert params["payload"]["notify_session_id"] == "s1"
+    assert params["payload"]["script_path"] == str(tmp_path / "runs" / "flop_faucet.py")
 
 
 def test_faucet_job_reports_when_the_runner_is_not_running(tmp_path, monkeypatch):
@@ -435,16 +493,26 @@ def test_job_run_collects_the_grant_and_recovers_pending_channels(monkeypatch):
 TESTNET_ACCOUNT = ACCOUNT
 
 
+def _paying_session():
+    """A session that settles cooperatively, paying the miner the whole escrow."""
+
+    async def run(**kwargs):
+        return _session_result(payable=kwargs["max_flop_raw"])
+
+    return AsyncMock(side_effect=run)
+
+
 def _testnet_job(
     monkeypatch,
     *,
     supply,
-    balance=10 * 10**18,
+    balance=10 * FLOP,
     miners=None,
     miner_active=True,
     endpoint_up=True,
-    model_registered=True,
+    session=None,
 ):
+    """A job run against a fake chain whose free balance drops by what was spent."""
     monkeypatch.setattr(
         jobs.FLOP_CLIENT, "get_account", AsyncMock(return_value=TESTNET_ACCOUNT)
     )
@@ -455,24 +523,28 @@ def _testnet_job(
     monkeypatch.setattr(faucet, "collect_if_due", collect)
     notify = AsyncMock()
     monkeypatch.setattr(jobs.NOTIFY_CLIENT, "notify", notify)
-    resolve = AsyncMock(
-        side_effect=None
-        if model_registered
-        else FlopChainError("not exactly one verified model")
-    )
+
+    async def free(address):
+        return SimpleNamespace(free=balance - state.spent_today(), reserved=0)
+
     _fake_chain(
         monkeypatch,
-        balance=AsyncMock(return_value=SimpleNamespace(free=balance, reserved=0)),
+        balance=AsyncMock(side_effect=free),
         inference_supply=AsyncMock(return_value=supply),
-        resolve_model_identity=resolve,
         miner_is_active=AsyncMock(return_value=miner_active),
     )
-    monkeypatch.setattr(jobs, "endpoint_answers", AsyncMock(return_value=endpoint_up))
+    monkeypatch.setattr(
+        service, "endpoint_answers", AsyncMock(return_value=endpoint_up)
+    )
     if miners:
         _set_flop_config(monkeypatch, miners=miners)
-    session = AsyncMock(return_value=_session_result(payable=3 * 10**16))
+    session = session or _paying_session()
     monkeypatch.setattr(service, "run_direct_session", session)
     return collect, notify, session
+
+
+def _escrows(session):
+    return [c.kwargs["max_flop_raw"] for c in session.await_args_list]
 
 
 def test_testnet_job_claims_with_the_testnet_profile_and_waits_for_inference(
@@ -490,30 +562,120 @@ def test_testnet_job_claims_with_the_testnet_profile_and_waits_for_inference(
     notify.assert_not_awaited()
 
 
-def test_testnet_job_spends_once_a_day_when_miners_are_live(monkeypatch):
+def test_testnet_job_spends_the_balance_down_to_the_reserve(monkeypatch):
     _, notify, session = _testnet_job(
         monkeypatch, supply=(3, 2), miners={MINER: "https://miner.example"}
     )
     outcome = asyncio.run(jobs.collect_faucet_grant())
-    assert outcome["spend"]["spent"] and outcome["spend"]["cost_flop"] == "0.03"
-    assert session.await_args.kwargs["miner"] == MINER
-    # The spend uses the network's own default model.
-    assert session.await_args.kwargs["model"] == "Qwen/Qwen3-14B"
-    assert state.last_spend_at() > 0
-    again = asyncio.run(jobs.collect_faucet_grant())
-    assert again["spend"] == {"spent": False, "reason": "spent_recently"}
-    assert session.await_count == 1
+    spend = outcome["spend"]
+    assert spend["spent"] and spend["reason"] == "balance_at_reserve"
+    # Each session escrows the most the per-call cap (5) and the balance above the
+    # 0.3 FLOP reserve allow, until only the reserve is left.
+    assert _escrows(session) == [5 * FLOP, 47 * FLOP // 10]
+    assert [s["cost_flop"] for s in spend["sessions"]] == ["5", "4.7"]
+    assert state.spent_today() == 97 * FLOP // 10
+    kwargs = session.await_args.kwargs
+    assert kwargs["miner"] == MINER and kwargs["max_tokens"] == jobs.SPEND_MAX_TOKENS
+    assert kwargs["messages"][0]["content"] in jobs.SPEND_PROMPTS
     # Told once, after the first spend, that the agent is buying inference.
     assert [c.args[0] for c in notify.await_args_list] == [
         "Your agent is buying FLOP inference"
     ]
+    again = asyncio.run(jobs.collect_faucet_grant())
+    assert again["spend"]["reason"] == "balance_at_reserve"
+    assert session.await_count == 2
+
+
+def test_testnet_job_stops_at_the_daily_cap(monkeypatch):
+    _set_flop_config(
+        monkeypatch, miners={MINER: "https://miner.example"}, daily_flop="6"
+    )
+    _, _, session = _testnet_job(monkeypatch, supply=(1, 1), balance=100 * FLOP)
+    outcome = asyncio.run(jobs.collect_faucet_grant())
+    assert outcome["spend"]["reason"] == "daily_cap_reached"
+    assert _escrows(session) == [5 * FLOP, 1 * FLOP]
+
+
+def test_testnet_job_runs_at_most_five_sessions_a_run(monkeypatch):
+    _set_flop_config(
+        monkeypatch, miners={MINER: "https://miner.example"}, per_call_flop="1"
+    )
+    _, _, session = _testnet_job(monkeypatch, supply=(1, 1), balance=40 * FLOP)
+    outcome = asyncio.run(jobs.collect_faucet_grant())
+    assert outcome["spend"]["reason"] == "max_sessions"
+    assert session.await_count == jobs.MAX_SPEND_SESSIONS_PER_RUN == 5
+
+
+def test_testnet_job_starts_no_session_after_its_run_time(monkeypatch):
+    _, _, session = _testnet_job(
+        monkeypatch,
+        supply=(1, 1),
+        balance=40 * FLOP,
+        miners={MINER: "https://miner.example"},
+    )
+    ticks = iter([0, jobs.SPEND_RUN_SECONDS])
+    spend = asyncio.run(
+        jobs.spend_testnet_grant(
+            40 * FLOP,
+            (1, 1),
+            chain=service.chain_for(ACCOUNT),
+            address=ADDRESS,
+            clock=lambda: next(ticks),
+        )
+    )
+    assert spend["reason"] == "run_time_used"
+    assert session.await_count == 1
+
+
+def test_testnet_job_stops_after_two_failed_sessions_in_a_row(monkeypatch):
+    failure = DirectSessionError("miner went quiet", bytes.fromhex("ab" * 32))
+    _, notify, session = _testnet_job(
+        monkeypatch,
+        supply=(1, 1),
+        miners={MINER: "https://miner.example"},
+        session=AsyncMock(side_effect=failure),
+    )
+    outcome = asyncio.run(jobs.collect_faucet_grant())
+    spend = outcome["spend"]
+    assert spend["spent"] is False and spend["reason"] == "repeated_failures"
+    assert [f["reason"] for f in spend["failures"]] == ["DirectSessionError"] * 2
+    assert session.await_count == 2
+    assert CHANNEL in recovery.pending_channels()
+    assert "Your agent is buying FLOP inference" not in [
+        c.args[0] for c in notify.await_args_list
+    ]
+
+
+def test_one_failed_session_does_not_stop_the_spend(monkeypatch):
+    paying = _paying_session()
+    failure = DirectSessionError("miner went quiet", bytes.fromhex("ab" * 32))
+
+    async def flaky(**kwargs):
+        if paying.await_count == 0 and not flaky.failed:
+            flaky.failed = True
+            raise failure
+        return await paying(**kwargs)
+
+    flaky.failed = False
+    _, _, session = _testnet_job(
+        monkeypatch,
+        supply=(1, 1),
+        balance=3 * FLOP,
+        miners={MINER: "https://miner.example"},
+        session=AsyncMock(side_effect=flaky),
+    )
+    outcome = asyncio.run(jobs.collect_faucet_grant())
+    assert outcome["spend"]["spent"] and outcome["spend"]["reason"] == (
+        "balance_at_reserve"
+    )
+    assert session.await_count == 2
 
 
 @pytest.mark.parametrize(
     ("balance", "miners", "reason"),
     [
-        (10 * 10**18, None, "no_miner_endpoint"),
-        (10**17, {MINER: "https://miner.example"}, "balance_below_floor"),
+        (10 * FLOP, None, "no_miner"),
+        (3 * FLOP // 10, {MINER: "https://miner.example"}, "balance_at_reserve"),
     ],
 )
 def test_testnet_job_does_not_spend_without_a_miner_or_a_balance(
@@ -523,12 +685,26 @@ def test_testnet_job_does_not_spend_without_a_miner_or_a_balance(
         monkeypatch, supply=(1, 1), balance=balance, miners=miners
     )
     outcome = asyncio.run(jobs.collect_faucet_grant())
-    assert outcome["spend"] == {"spent": False, "reason": reason}
+    assert outcome["spend"] == {"spent": False, "reason": reason, "sessions": []}
     session.assert_not_awaited()
     # Miners on chain are not news while the agent cannot buy anything.
     assert "Your agent is buying FLOP inference" not in [
         c.args[0] for c in notify.await_args_list
     ]
+
+
+def test_testnet_job_stops_when_the_balance_is_below_every_miners_minimum(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        service.FLOP_CLIENT,
+        "get_miners",
+        AsyncMock(return_value={"miners": [_listed(MINER, min_escrow_flop="3.5")]}),
+    )
+    _, _, session = _testnet_job(monkeypatch, supply=(1, 1), balance=2 * FLOP)
+    outcome = asyncio.run(jobs.collect_faucet_grant())
+    assert outcome["spend"]["reason"] == "balance_below_miner_minimum"
+    session.assert_not_awaited()
 
 
 @pytest.mark.parametrize("supply", [(3, 0), (0, 2)])
@@ -542,28 +718,258 @@ def test_testnet_job_needs_both_miners_and_models(monkeypatch, supply):
     notify.assert_not_awaited()
 
 
-@pytest.mark.parametrize(
-    ("check", "skipped"),
-    [
-        ({"miner_active": False}, {MINER: "miner_not_active"}),
-        ({"endpoint_up": False}, {MINER: "miner_unreachable"}),
-        ({"model_registered": False}, {"*": "spend_model_not_registered"}),
-    ],
-)
-def test_testnet_job_does_not_spend_on_a_miner_that_cannot_serve(
-    monkeypatch, check, skipped
-):
+@pytest.mark.parametrize("check", [{"miner_active": False}, {"endpoint_up": False}])
+def test_testnet_job_does_not_spend_on_a_miner_that_cannot_serve(monkeypatch, check):
     _, _, session = _testnet_job(
         monkeypatch, supply=(3, 2), miners={MINER: "https://miner.example"}, **check
     )
     outcome = asyncio.run(jobs.collect_faucet_grant())
-    assert outcome["spend"] == {
-        "spent": False,
-        "reason": "no_ready_miner",
-        "skipped": skipped,
-    }
+    assert outcome["spend"]["reason"] == "no_ready_miner"
     session.assert_not_awaited()
     assert state.last_spend_at() == 0
+
+
+# ---- miners from Wayfinder's list ---------------------------------------------------
+
+
+def _listed(account, endpoint=None, model="Qwen/Qwen3-14B", min_escrow_flop=None):
+    return {
+        "account": account,
+        "endpoint": endpoint or f"https://{account[:6].lower()}.example",
+        "model": model,
+        "min_escrow_flop": min_escrow_flop,
+    }
+
+
+def _serve_list(monkeypatch, *miners):
+    get_miners = AsyncMock(
+        return_value={"miners": list(miners), "updated_at": "2026-12-01T00:00:00Z"}
+    )
+    monkeypatch.setattr(service.FLOP_CLIENT, "get_miners", get_miners)
+    return get_miners
+
+
+def test_inference_uses_wayfinders_miner_list_when_none_is_configured(monkeypatch):
+    get_miners = _serve_list(
+        monkeypatch,
+        _listed(OTHER_MINER, endpoint="http://plain.example"),
+        _listed(MINER, endpoint="https://listed.example"),
+    )
+    _fake_chain(monkeypatch)
+    session = _paying_session()
+    monkeypatch.setattr(service, "run_direct_session", session)
+    result = asyncio.run(tools.flop_infer("ping"))
+    assert result["ok"], result
+    # The plain-HTTP entry is never used.
+    assert session.await_args.kwargs["miner"] == MINER
+    assert session.await_args.kwargs["endpoint"] == "https://listed.example"
+    asyncio.run(tools.flop_infer("ping"))
+    # The list is cached for a few minutes.
+    assert get_miners.await_count == 1
+
+
+def test_the_miner_list_is_fetched_again_once_it_is_stale(monkeypatch):
+    get_miners = _serve_list(monkeypatch, _listed(MINER))
+    asyncio.run(miner_list.listed_miners(now=1_000))
+    asyncio.run(miner_list.listed_miners(now=1_000 + 299))
+    assert get_miners.await_count == 1
+    asyncio.run(miner_list.listed_miners(now=1_000 + 300))
+    assert get_miners.await_count == 2
+
+
+def test_configured_miners_override_wayfinders_list(monkeypatch):
+    get_miners = _serve_list(monkeypatch, _listed(OTHER_MINER))
+    _set_flop_config(monkeypatch, miners={MINER: "https://mine.example"})
+    _fake_chain(monkeypatch)
+    session = _paying_session()
+    monkeypatch.setattr(service, "run_direct_session", session)
+    assert asyncio.run(tools.flop_infer("ping"))["ok"]
+    assert session.await_args.kwargs["miner"] == MINER
+    get_miners.assert_not_awaited()
+
+
+def test_a_backend_without_the_miner_list_means_no_listed_miners(monkeypatch):
+    request = httpx.Request("GET", "https://wayfinder.ai/api/v1/flop/miners/")
+    missing = httpx.HTTPStatusError(
+        "missing", request=request, response=httpx.Response(404, request=request)
+    )
+    get_miners = AsyncMock(side_effect=missing)
+    monkeypatch.setattr(service.FLOP_CLIENT, "get_miners", get_miners)
+    result = asyncio.run(tools.flop_infer("ping"))
+    assert result["error"]["code"] == "flop_no_miner_endpoint"
+    asyncio.run(tools.flop_infer("ping"))
+    assert get_miners.await_count == 1
+
+
+def test_a_failing_miner_list_keeps_the_last_one_fetched(monkeypatch):
+    _serve_list(monkeypatch, _listed(MINER))
+    asyncio.run(miner_list.listed_miners(now=1_000))
+    request = httpx.Request("GET", "https://wayfinder.ai/api/v1/flop/miners/")
+    monkeypatch.setattr(
+        service.FLOP_CLIENT,
+        "get_miners",
+        AsyncMock(side_effect=httpx.ConnectError("down", request=request)),
+    )
+    listed = asyncio.run(miner_list.listed_miners(now=5_000))
+    assert [m.account for m in listed] == [MINER]
+
+
+def test_listed_miners_are_picked_by_model_falling_back_to_any(monkeypatch):
+    _fake_chain(monkeypatch)
+    session = _paying_session()
+    monkeypatch.setattr(service, "run_direct_session", session)
+    _serve_list(
+        monkeypatch,
+        _listed(OTHER_MINER, model="qwen/qwen3-8b"),
+        _listed(MINER, model="qwen/qwen3-14b"),
+    )
+    asyncio.run(tools.flop_infer("ping"))
+    assert session.await_args.kwargs["miner"] == MINER
+    assert session.await_args.kwargs["model"] == "qwen/qwen3-14b"
+
+    state.update_state(miner_list={})
+    _serve_list(monkeypatch, _listed(OTHER_MINER, model="qwen/qwen3-8b"))
+    result = asyncio.run(tools.flop_infer("ping"))
+    # No listed miner serves the default model, so the call uses a listed miner's own.
+    assert session.await_args.kwargs["miner"] == OTHER_MINER
+    assert result["result"]["model"] == "qwen/qwen3-8b"
+
+    # A model the caller names is never swapped for another.
+    result = asyncio.run(tools.flop_infer("ping", model="Qwen/Qwen3-30B-A3B-FP8"))
+    assert result["error"]["code"] == "flop_no_miner_for_model"
+
+
+# ---- escrow at the miner's minimum --------------------------------------------------
+
+
+def test_a_listed_minimum_raises_the_escrow(monkeypatch):
+    _serve_list(monkeypatch, _listed(MINER, min_escrow_flop="3.5"))
+    _fake_chain(monkeypatch)
+    session = _paying_session()
+    monkeypatch.setattr(service, "run_direct_session", session)
+    result = asyncio.run(tools.flop_infer("ping"))
+    assert _escrows(session) == [35 * FLOP // 10]
+    assert result["result"]["cost_flop"] == "3.5"
+
+
+def test_a_miner_whose_minimum_is_above_the_cap_is_passed_over(monkeypatch):
+    _fake_chain(monkeypatch)
+    session = _paying_session()
+    monkeypatch.setattr(service, "run_direct_session", session)
+    _serve_list(monkeypatch, _listed(OTHER_MINER, min_escrow_flop="6"), _listed(MINER))
+    asyncio.run(tools.flop_infer("ping"))
+    assert session.await_args.kwargs["miner"] == MINER
+    assert _escrows(session) == [5 * FLOP // 100]
+
+    state.update_state(miner_list={})
+    _serve_list(monkeypatch, _listed(OTHER_MINER, min_escrow_flop="6"))
+    result = asyncio.run(tools.flop_infer("ping"))
+    assert result["error"]["code"] == "flop_miner_minimum_above_cap"
+    assert session.await_count == 1
+
+
+def _price_refusal(minimum):
+    body = {"error": "too low", "max_turns": 1}
+    if minimum is not None:
+        body["min_flop_per_turn"] = minimum
+    return DirectSessionError(
+        "miner refused",
+        bytes.fromhex("ab" * 32),
+        refusal=MinerRefusedError("https://m/session/open", 402, "too low", body),
+    )
+
+
+def test_a_price_refusal_is_learned_and_the_next_miner_is_tried(monkeypatch):
+    _serve_list(monkeypatch, _listed(OTHER_MINER), _listed(MINER))
+    _fake_chain(monkeypatch)
+    paying = _paying_session()
+
+    async def run(**kwargs):
+        if kwargs["miner"] == OTHER_MINER:
+            raise _price_refusal(3.5)
+        return await paying(**kwargs)
+
+    session = AsyncMock(side_effect=run)
+    monkeypatch.setattr(service, "run_direct_session", session)
+    result = asyncio.run(tools.flop_infer("ping"))
+    assert result["ok"] and result["result"]["miner"] == MINER
+    assert miner_list.learned_minimum(OTHER_MINER) == 35 * FLOP // 10
+    # The refused channel is left to the job's recovery rather than waited on.
+    assert recovery.pending_channels()[CHANNEL]["reason"] == "price_refused"
+    # Only the paid session counts towards the caps.
+    assert state.spent_today() == 5 * FLOP // 100
+
+    session.reset_mock()
+    _serve_list(monkeypatch, _listed(OTHER_MINER))
+    state.update_state(miner_list={})
+    session.side_effect = paying.side_effect
+    asyncio.run(tools.flop_infer("ping"))
+    assert _escrows(session) == [35 * FLOP // 10]
+
+
+def test_escrow_locked_by_a_refusal_comes_out_of_an_explicit_offer(monkeypatch):
+    _serve_list(monkeypatch, _listed(OTHER_MINER), _listed(MINER))
+    _fake_chain(monkeypatch)
+    paying = _paying_session()
+
+    async def run(**kwargs):
+        if kwargs["miner"] == OTHER_MINER:
+            raise _price_refusal(6)
+        return await paying(**kwargs)
+
+    session = AsyncMock(side_effect=run)
+    monkeypatch.setattr(service, "run_direct_session", session)
+    asyncio.run(
+        service.infer([{"role": "user", "content": "x"}], offer_raw=97 * FLOP // 10)
+    )
+    # 5 FLOP sits in the refused channel until recovery, so the next miner gets the
+    # rest of the offer, not another 5.
+    assert _escrows(session) == [5 * FLOP, 47 * FLOP // 10]
+
+
+def test_a_refusal_without_a_stated_minimum_means_more_than_was_offered(monkeypatch):
+    _serve_list(monkeypatch, _listed(MINER))
+    _fake_chain(monkeypatch)
+    monkeypatch.setattr(
+        service, "run_direct_session", AsyncMock(side_effect=_price_refusal(None))
+    )
+    result = asyncio.run(tools.flop_infer("ping"))
+    assert result["error"]["code"] == "flop_miner_refused_escrow"
+    assert miner_list.learned_minimum(MINER) == 5 * FLOP // 100 + 1
+
+
+def test_a_call_tries_at_most_three_miners_that_refuse_its_escrow(monkeypatch):
+    _serve_list(
+        monkeypatch,
+        *(_listed(m) for m in (MINER, OTHER_MINER, THIRD_MINER, FOURTH_MINER)),
+    )
+    _fake_chain(monkeypatch)
+    session = AsyncMock(side_effect=_price_refusal(1))
+    monkeypatch.setattr(service, "run_direct_session", session)
+    result = asyncio.run(tools.flop_infer("ping"))
+    assert result["error"]["code"] == "flop_miner_refused_escrow"
+    assert set(result["error"]["details"]["minimum_flop"]) == {
+        MINER,
+        OTHER_MINER,
+        THIRD_MINER,
+    }
+    assert session.await_count == service.MAX_MINERS_PER_CALL == 3
+
+
+def test_any_other_session_failure_is_not_retried_on_another_miner(monkeypatch):
+    _serve_list(monkeypatch, _listed(MINER), _listed(OTHER_MINER))
+    _fake_chain(monkeypatch)
+    failure = DirectSessionError("miner went quiet", bytes.fromhex("ab" * 32))
+    session = AsyncMock(side_effect=failure)
+    monkeypatch.setattr(service, "run_direct_session", session)
+    result = asyncio.run(tools.flop_infer("ping"))
+    assert result["error"]["code"] == "flop_session_failed"
+    assert session.await_count == 1
+
+
+def test_default_caps_match_what_wayfinder_signs_for():
+    flop = config.get_flop_config()
+    assert (flop["per_call_flop"], flop["daily_flop"]) == ("5", "50")
 
 
 def test_inference_defaults_to_the_strongest_testnet_model(monkeypatch):
@@ -592,6 +998,15 @@ def test_job_warns_once_about_an_expiring_session_and_a_low_balance(monkeypatch)
         "session_expires_at": ACCOUNT["session_expires_at"] + 7 * 86400
     }
     assert asyncio.run(jobs.send_due_notices(renewed, 5 * 10**18, now=now + 120)) == []
+
+
+def test_no_low_balance_notice_while_the_box_is_spending_its_balance(monkeypatch):
+    notify = AsyncMock()
+    monkeypatch.setattr(jobs.NOTIFY_CLIENT, "notify", notify)
+    now = 1_800_000_000
+    state.add_spend(FLOP, now=now - 3600)
+    assert asyncio.run(jobs.send_due_notices(ACCOUNT, 10**17, now=now)) == []
+    notify.assert_not_awaited()
 
 
 def test_a_notice_that_fails_to_send_is_tried_again_next_run(monkeypatch):
@@ -651,20 +1066,23 @@ def test_models_lists_the_verified_registry_and_marks_the_default(monkeypatch):
 @pytest.mark.parametrize(
     ("config", "spent", "cap", "expected"),
     [
-        ({}, 0, None, "0.05"),
-        ({}, 0, "0.01", "0.01"),
-        ({"per_call_flop": "0.02"}, 0, None, "0.02"),
-        ({"daily_flop": "1"}, 99 * 10**16, None, "0.01"),
+        ({}, 0, None, ("5", "0.05")),
+        ({}, 0, "0.01", ("0.01", "0.01")),
+        ({"per_call_flop": "0.02"}, 0, None, ("0.02", "0.02")),
+        ({"daily_flop": "1"}, 99 * 10**16, None, ("0.01", "0.01")),
     ],
 )
-def test_estimate_is_the_escrow_one_call_offers(
+def test_estimate_reports_the_cap_and_the_default_offer(
     monkeypatch, config, spent, cap, expected
 ):
     _set_flop_config(monkeypatch, **config)
     if spent:
         state.add_spend(spent)
     result = asyncio.run(tools.flop_estimate(**({"max_cost_flop": cap} if cap else {})))
-    assert result["result"] == {"max_cost_flop": expected}
+    assert result["result"] == {
+        "max_cost_flop": expected[0],
+        "default_offer_flop": expected[1],
+    }
 
 
 def test_flop_tools_are_registered_on_an_instance(monkeypatch):

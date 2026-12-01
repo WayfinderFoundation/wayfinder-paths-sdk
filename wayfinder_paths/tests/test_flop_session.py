@@ -14,6 +14,7 @@ import pytest
 import sr25519
 
 from wayfinder_paths.core.flop import miner as miner_wire
+from wayfinder_paths.core.flop import session as session_module
 from wayfinder_paths.core.flop import wire
 from wayfinder_paths.core.flop.account import (
     account_id_from_address,
@@ -1463,6 +1464,102 @@ async def test_any_other_open_refusal_is_not_retried(chain, miner):
     assert len(attempts) == 1
     assert failure.value.recovery == "refunded"
     assert miner.turn_inputs == []
+
+
+def _open_refused_for_price(miner: FakeMiner, body: dict[str, Any]) -> list[int]:
+    attempts: list[int] = []
+
+    def open_(payload: dict[str, Any]) -> httpx.Response:
+        attempts.append(miner.chain.now)
+        return httpx.Response(402, json=body)
+
+    miner._open = open_
+    return attempts
+
+
+PRICE_REFUSAL = {
+    "error": "this miner serves at least 3.5 FLOP per turn",
+    "min_flop_per_turn": 3.5,
+    "channel_escrow_flop": "1",
+    "max_turns": 1,
+}
+
+
+async def test_a_price_refusal_can_be_left_for_later_recovery(chain, miner):
+    attempts = _open_refused_for_price(miner, PRICE_REFUSAL)
+
+    with pytest.raises(DirectSessionError, match="402") as failure:
+        await run(chain, miner, defer_price_refusal=True)
+
+    assert len(attempts) == 1
+    # Nothing is submitted after the open: the refund is left to the caller's recovery.
+    assert chain.functions() == ["force_open"]
+    assert failure.value.recovery is None
+    assert failure.value.refusal is not None
+    assert failure.value.refusal.price_refused
+    assert failure.value.refusal.min_flop_per_turn == "3.5"
+    assert miner.turn_inputs == []
+
+
+async def test_a_price_refusal_is_refunded_here_unless_deferred(chain, miner):
+    _open_refused_for_price(miner, PRICE_REFUSAL)
+
+    with pytest.raises(DirectSessionError, match="402") as failure:
+        await run(chain, miner)
+
+    assert failure.value.recovery == "refunded"
+    assert failure.value.refusal is not None and failure.value.refusal.status == 402
+
+
+@pytest.mark.parametrize(
+    ("body", "minimum"),
+    [
+        ({"min_flop_per_turn": 3.5}, "3.5"),
+        ({"min_flop_per_turn": "0.75"}, "0.75"),
+        ({"min_flop_per_turn": 2}, "2"),
+        ({"min_flop_per_turn": True}, None),
+        ({"min_flop_per_turn": -1}, None),
+        ({"min_flop_per_turn": "lots"}, None),
+        ({"min_flop_per_turn": "NaN"}, None),
+        ({}, None),
+    ],
+)
+def test_a_refusal_states_the_miners_minimum_only_when_it_is_a_positive_amount(
+    body, minimum
+):
+    refusal = miner_wire.MinerRefusedError("https://m/session/open", 402, "", body)
+    assert refusal.min_flop_per_turn == minimum
+
+
+def test_close_waits_longer_than_other_miner_requests():
+    assert miner_wire.REQUEST_TIMEOUT_SECONDS == 60
+    assert miner_wire.CLOSE_TIMEOUT_SECONDS == 180
+    assert session_module.RECONCILE_MS == 240_000
+
+
+async def test_close_is_sent_with_the_close_timeout(monkeypatch):
+    timeouts: dict[str, float] = {}
+
+    async def exchange(self, method, path, *, headers, body=None, timeout=0):
+        timeouts[path] = timeout
+        return httpx.Response(200), b'{"settled": null}'
+
+    monkeypatch.setattr(MinerSession, "_exchange", exchange)
+    session = MinerEndpoint("https://miner.example").session(
+        b"\x01" * 32, SessionKey.generate()
+    )
+    session._challenge = "c"
+    claim = miner_wire.SettlementClaim(
+        channel_id=b"\x01" * 32,
+        final_root=b"\x00" * 32,
+        aggregate_gn=1,
+        payable=1,
+        agent_receipt_sig=b"\x00" * 64,
+        claimed_measured_root=b"\x00" * 32,
+    )
+    await session.close(claim)
+    await session.open(b"\x02" * 32)
+    assert timeouts == {"/session/close": 180, "/session/open": 60}
 
 
 # ---- endpoint reachability ------------------------------------------------------------

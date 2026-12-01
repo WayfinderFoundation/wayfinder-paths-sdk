@@ -64,7 +64,9 @@ FINALITY_WAIT_MS = 60_000
 # ours, so it can refuse a channel we already see open. Its refusal says so; wait for it.
 MINER_CATCH_UP_MS = 60_000
 MINER_CATCH_UP_POLL_SECONDS = 2.0
-RECONCILE_MS = 60_000
+# How long the finalized chain is watched for the settlement after the miner was handed
+# the claim; a miner may take minutes to get it on chain.
+RECONCILE_MS = 240_000
 TIMING_PAD_MS = 250 + 100
 TERMINAL_EVENTS = (
     "Settled",
@@ -83,14 +85,21 @@ class ReceiptError(Exception):
 class DirectSessionError(Exception):
     """The session failed after its channel was opened: FLOP may still be escrowed in
     `channel_id`. `recovery` is "refunded" or "force_settled" when this run got the
-    escrow released or the verified work posted, and None when it could not."""
+    escrow released or the verified work posted, and None when it could not. `refusal`
+    is the miner's HTTP refusal when that is what ended the session."""
 
     def __init__(
-        self, message: str, channel_id: bytes, *, recovery: str | None = None
+        self,
+        message: str,
+        channel_id: bytes,
+        *,
+        recovery: str | None = None,
+        refusal: MinerRefusedError | None = None,
     ) -> None:
         super().__init__(f"{message} (channel {to_hex(channel_id)})")
         self.channel_id = channel_id
         self.recovery = recovery
+        self.refusal = refusal
 
 
 class _ReconciliationUnknown(Exception):
@@ -453,6 +462,7 @@ class _DirectSession:
         expected_enclave_key: bytes | None,
         sleep: Callable[[float], Awaitable[None]],
         now_ms: Callable[[], int],
+        defer_price_refusal: bool = False,
     ) -> None:
         self.chain = chain
         self.signer = signer
@@ -473,6 +483,7 @@ class _DirectSession:
         self.verifier: ReceiptVerifier | None = None
         self.force_outcome_unknown = False
         self.recovery: str | None = None
+        self.defer_price_refusal = defer_price_refusal
 
     # ---- chain ----------------------------------------------------------------------
 
@@ -824,6 +835,19 @@ class _DirectSession:
             ) from cause
         if isinstance(cause, _TerminalOutcome):
             raise DirectSessionError(str(cause), self.channel_id) from cause
+        refusal = cause if isinstance(cause, MinerRefusedError) else None
+        if (
+            self.defer_price_refusal
+            and refusal is not None
+            and refusal.price_refused
+            and (self.verifier is None or self.verifier.turns_verified == 0)
+        ):
+            # Nothing was served, so the escrow can only come back by refund, which
+            # the chain allows once the channel's lifetime is over. The caller has
+            # asked to recover it later rather than wait here.
+            raise DirectSessionError(
+                str(cause), self.channel_id, refusal=refusal
+            ) from cause
         try:
             verifier = self.verifier
             if verifier is not None and verifier.turns_verified > 0:
@@ -847,7 +871,10 @@ class _DirectSession:
                 "session and recovery errors", [cause, recovery_error]
             )
         raise DirectSessionError(
-            str(cause) or type(cause).__name__, self.channel_id, recovery=self.recovery
+            str(cause) or type(cause).__name__,
+            self.channel_id,
+            recovery=self.recovery,
+            refusal=refusal,
         ) from cause
 
 
@@ -865,12 +892,18 @@ async def run_direct_session(
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     now_ms: Callable[[], int] = wall_clock_ms,
     transport: httpx.AsyncBaseTransport | None = None,
+    defer_price_refusal: bool = False,
 ) -> DirectSessionResult:
     """Run one chat turn (a prompt or a whole message history) on exactly the named
     miner, paid from `signer`'s account.
 
     `max_flop_raw` is escrowed in full. A cooperative close pays all of it to the
     miner; only a forced settlement prices the turn at the tariff and returns the rest.
+
+    A miner that refuses the escrow as too low (HTTP 402) normally has the channel
+    refunded before this returns, which takes the channel's whole lifetime. With
+    `defer_price_refusal` the error is raised at once with `recovery` None, and the
+    caller must close the channel out later.
     """
     if (prompt is None) == (messages is None):
         raise ValueError("supply exactly one of prompt or messages")
@@ -935,5 +968,6 @@ async def run_direct_session(
         expected_enclave_key=None,
         sleep=sleep,
         now_ms=now_ms,
+        defer_price_refusal=defer_price_refusal,
     )
     return await session.run(opened_by, "ForceOpenRequested", turn_input)

@@ -7,7 +7,8 @@ from wayfinder_paths.core.config import get_api_base_url
 
 
 class FlopClient(WayfinderClient):
-    """The Wayfinder backend's FLOP routes: account record, restricted signing, activity."""
+    """The Wayfinder backend's FLOP routes: account record, restricted signing, miner list,
+    activity."""
 
     async def get_account(self) -> dict[str, Any]:
         response = await self._authed_request(
@@ -39,6 +40,15 @@ class FlopClient(WayfinderClient):
             json={"kind": "faucet_claim", "nonce": nonce},
         )
         return response.json()["signature"]
+
+    async def get_miners(self) -> dict[str, Any]:
+        """Miners Wayfinder knows serve direct sessions:
+        `{"miners": [{"account", "endpoint", "model", "min_escrow_flop"}], "updated_at"}`.
+        """
+        response = await self._authed_request(
+            "GET", f"{get_api_base_url()}/flop/miners/"
+        )
+        return response.json()
 
     async def get_activity(self, limit: int = 20) -> dict[str, Any]:
         response = await self._authed_request(

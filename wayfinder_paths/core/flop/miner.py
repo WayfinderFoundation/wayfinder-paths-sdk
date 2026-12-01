@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable
 from contextlib import aclosing
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
@@ -35,6 +36,9 @@ MAX_RESPONSE_BYTES = 32 * 1024 * 1024
 PROBE_TIMEOUT_SECONDS = 10
 REQUEST_TIMEOUT_SECONDS = 60
 TURN_TIMEOUT_SECONDS = 60
+# A miner answers /session/close only after its settlement is on chain, which can take
+# minutes; giving up earlier leaves the outcome to be reconciled from the chain.
+CLOSE_TIMEOUT_SECONDS = 180
 ERROR_TEXT_CHARS = 300
 TX_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
 
@@ -57,17 +61,41 @@ class MinerTurnError(MinerError):
 
 
 class MinerRefusedError(MinerError):
-    """The miner answered a request with an HTTP error. `detail` is its unsigned text."""
+    """The miner answered a request with an HTTP error. `detail` is its unsigned text and
+    `body` its JSON object, if it sent one."""
 
-    def __init__(self, url: str, status: int, detail: str) -> None:
+    def __init__(
+        self, url: str, status: int, detail: str, body: dict[str, Any] | None = None
+    ) -> None:
         super().__init__(f"{url} -> {status} {detail}")
         self.status = status
         self.detail = detail
+        self.body = body or {}
 
     @property
     def channel_not_seen_yet(self) -> bool:
         """The miner's own node has not caught up with the channel's open."""
         return self.status == 400 and "channel not found" in self.detail.lower()
+
+    @property
+    def price_refused(self) -> bool:
+        """The miner will not serve for the escrow the channel offers (HTTP 402)."""
+        return self.status == 402
+
+    @property
+    def min_flop_per_turn(self) -> str | None:
+        """The least the miner says it serves a turn for, in FLOP, when it says so."""
+        value = self.body.get("min_flop_per_turn")
+        if isinstance(value, bool) or not isinstance(value, int | float | str):
+            return None
+        text = str(value).strip()
+        try:
+            amount = Decimal(text)
+        except InvalidOperation:
+            return None
+        if not amount.is_finite() or amount <= 0:
+            return None
+        return format(amount, "f")
 
 
 class RequestSigner(Protocol):
@@ -488,6 +516,14 @@ def _error_text(body: bytes) -> str:
     return " ".join(body.decode(errors="replace").split())[:ERROR_TEXT_CHARS]
 
 
+def _json_object(body: bytes) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 async def _read_capped(response: httpx.Response) -> bytes:
     body = bytearray()
     async with aclosing(response.aiter_bytes()) as chunks:
@@ -599,13 +635,14 @@ class MinerSession:
         *,
         headers: dict[str, str],
         body: str | None = None,
+        timeout: float = REQUEST_TIMEOUT_SECONDS,
     ) -> tuple[httpx.Response, bytes]:
         url = self._endpoint.base_url + path
         content = body.encode() if body is not None else None
         try:
             async with (
-                asyncio.timeout(REQUEST_TIMEOUT_SECONDS),
-                self._endpoint.client(REQUEST_TIMEOUT_SECONDS) as client,
+                asyncio.timeout(timeout),
+                self._endpoint.client(timeout) as client,
                 client.stream(
                     method, url, headers=headers, content=content
                 ) as response,
@@ -613,11 +650,15 @@ class MinerSession:
                 _refuse_unsafe(response)
                 return response, await _read_capped(response)
         except (TimeoutError, httpx.TimeoutException) as error:
-            raise MinerTimeoutError(
-                f"{url} timed out after {REQUEST_TIMEOUT_SECONDS}s"
-            ) from error
+            raise MinerTimeoutError(f"{url} timed out after {timeout}s") from error
 
-    async def _post(self, path: str, payload: dict[str, Any]) -> Any:
+    async def _post(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        timeout: float = REQUEST_TIMEOUT_SECONDS,
+    ) -> Any:
         url = self._endpoint.base_url + path
         body = compact_json(payload)
         headers = {
@@ -625,9 +666,13 @@ class MinerSession:
             # The reference signs the URL's whole path here, including any base prefix.
             **self._signed("POST", urlparse(url).path, body),
         }
-        response, raw = await self._exchange("POST", path, headers=headers, body=body)
+        response, raw = await self._exchange(
+            "POST", path, headers=headers, body=body, timeout=timeout
+        )
         if not response.is_success:
-            raise MinerRefusedError(url, response.status_code, _error_text(raw))
+            raise MinerRefusedError(
+                url, response.status_code, _error_text(raw), _json_object(raw)
+            )
         try:
             return json.loads(raw)
         except ValueError as error:
@@ -748,6 +793,7 @@ class MinerSession:
                 "claimedMeasuredRoot": to_hex(claim.claimed_measured_root),
                 "transcriptRef": None,
             },
+            timeout=CLOSE_TIMEOUT_SECONDS,
         )
         settled = response.get("settled") if isinstance(response, dict) else None
         if not settled:
