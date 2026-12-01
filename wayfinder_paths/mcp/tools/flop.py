@@ -37,7 +37,7 @@ def _failure(exc: Exception) -> dict[str, Any]:
     if isinstance(exc, httpx.HTTPStatusError):
         return _backend_error(exc)
     if isinstance(exc, service.FlopError):
-        return err(exc.code, str(exc))
+        return err(exc.code, str(exc), exc.details)
     if isinstance(exc, DirectSessionError):
         return err(
             "flop_session_failed",
@@ -115,6 +115,8 @@ async def flop_status() -> dict:
             },
             "account_limits": account.get("limits"),
             "direct_miners_configured": len(config["miners"]),
+            # Configured miners override the list Wayfinder serves.
+            "miner_source": "config" if config["miners"] else "wayfinder",
             "faucet_next_eligible_at": faucet.next_eligible_at(address) or None,
             "faucet_waiting_for_spend": faucet.waiting_for_spend(address),
             # Scheduling is repeated here so a box whose runner was down when the
@@ -182,15 +184,22 @@ async def flop_models() -> dict:
 async def flop_estimate(max_cost_flop: str = UNSET) -> dict:
     """The most one flop_infer call can cost right now.
 
-    FLOP Testnet lists no prices: each call offers the miner a fixed escrow, and a
-    cooperative settlement pays all of it. This reports that escrow after the per-call
-    cap, the daily cap already spent, and `max_cost_flop` if given.
+    FLOP Testnet lists no prices on chain: each call escrows a default offer, raised to
+    the miner's minimum when that is known, and a cooperative settlement pays all of it.
+    `max_cost_flop` is the cap after the per-call cap, the daily cap already spent, and
+    `max_cost_flop` if given; `default_offer_flop` is the escrow for a miner whose
+    minimum is lower or unknown.
     """
     try:
         ceiling = service.spend_ceiling_raw(_optional(max_cost_flop))
     except Exception as exc:  # noqa: BLE001
         return _failure(exc)
-    return ok({"max_cost_flop": raw_to_flop(service.direct_escrow_raw(ceiling))})
+    return ok(
+        {
+            "max_cost_flop": raw_to_flop(ceiling),
+            "default_offer_flop": raw_to_flop(service.direct_escrow_raw(ceiling)),
+        }
+    )
 
 
 @catch_errors
@@ -204,11 +213,13 @@ async def flop_infer(
 ) -> dict:
     """Run one prompt on a FLOP model and pay for it in FLOP.
 
-    Opens a compute channel from the user's own FLOP account with a miner listed in
-    system.flop.miners (the first one unless `miner` names another), verifies the miner's
-    signed receipt and settles. FLOP Testnet has no hosted gateway, so without a
-    configured miner this returns flop_no_miner_endpoint. Without `model` it uses the
-    strongest model Testnet serves (see flop_models).
+    Opens a compute channel from the user's own FLOP account with a miner, verifies the
+    miner's signed receipt and settles. Miners come from system.flop.miners when that is
+    set, otherwise from Wayfinder's list of FLOP Testnet miners (the first that fits
+    unless `miner` names one); with neither this returns flop_no_miner_endpoint. Each
+    call escrows at least the miner's minimum, within the caps. Without `model` it uses
+    the strongest model Testnet serves (see flop_models), or a listed miner's own model
+    when no listed miner serves that one.
 
     Spend is capped per call and per day (see flop_status). Use this for real work the
     user or task needs; do not loop it to generate activity.
