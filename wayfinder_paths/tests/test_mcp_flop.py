@@ -2,7 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -1094,3 +1094,34 @@ def test_flop_tools_are_registered_on_an_instance(monkeypatch):
         "flop_status", "flop_connect", "flop_models", "flop_estimate",
         "flop_infer", "flop_faucet", "flop_activity", "flop_subagent",
     } <= names  # fmt: skip
+
+
+def test_a_stale_connection_is_reopened_for_the_balance_between_sessions():
+    # The connection sits idle through a session; a read that fails on it is
+    # retried once on a fresh connection instead of ending the run.
+    chain = SimpleNamespace(
+        balance=AsyncMock(
+            side_effect=[RuntimeError("stale socket"), SimpleNamespace(free=7)]
+        ),
+        close=Mock(),
+    )
+    assert asyncio.run(jobs._fresh_balance(chain, ADDRESS)) == 7
+    chain.close.assert_called_once()
+
+
+def test_a_balance_that_stays_unreadable_ends_the_run_and_says_why(monkeypatch):
+    _, _, session = _testnet_job(
+        monkeypatch, supply=(1, 1), miners={MINER: "https://miner.example"}
+    )
+    chain = SimpleNamespace(
+        balance=AsyncMock(side_effect=RuntimeError("down")), close=Mock()
+    )
+    spend = asyncio.run(
+        jobs.spend_testnet_grant(10 * FLOP, (1, 1), chain=chain, address=ADDRESS)
+    )
+    assert spend["reason"] == "balance_unreadable"
+    assert spend["failures"][-1] == {
+        "reason": "balance_unreadable",
+        "error": "RuntimeError",
+    }
+    assert session.await_count == 1

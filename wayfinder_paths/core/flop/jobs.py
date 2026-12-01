@@ -180,10 +180,15 @@ async def spend_testnet_grant(
                 reason = "repeated_failures"
                 break
         # Read again: a failed session may also have left escrow locked in its channel.
+        # The connection sat idle through the session (minutes, at worst), so a failed
+        # read is retried once on a fresh connection before the run gives up.
         try:
-            balance_raw = (await chain.balance(address)).free
-        except Exception:  # noqa: BLE001 - nothing more is spent without a balance
+            balance_raw = await _fresh_balance(chain, address)
+        except Exception as exc:  # noqa: BLE001 - nothing more is spent without a balance
             reason = "balance_unreadable"
+            failures.append(
+                {"reason": "balance_unreadable", "error": type(exc).__name__}
+            )
             break
     outcome: dict[str, Any] = {
         "spent": bool(sessions),
@@ -193,6 +198,14 @@ async def spend_testnet_grant(
     if failures:
         outcome["failures"] = failures
     return outcome
+
+
+async def _fresh_balance(chain: FlopChain, address: str) -> int:
+    try:
+        return (await chain.balance(address)).free
+    except Exception:  # noqa: BLE001 - a stale connection fails in more ways than one
+        chain.close()
+        return (await chain.balance(address)).free
 
 
 async def send_due_notices(
