@@ -39,7 +39,7 @@ They are small, have short context windows and no tools. They are suited to summ
 ## Limits
 
 - Every call spends FLOP from the user's account, capped per call and per day. Stay within the job you were given; if the job would need more than about ten calls, do the first ten and report what remains.
-- If a call returns `flop_daily_cap_reached`, `flop_limit_exceeded`, `flop_no_miner_endpoint` or a session error, stop and report it. Do not work around caps.
+- If a call returns `flop_daily_cap_reached`, `flop_limit_exceeded`, `flop_no_miner_endpoint`, `flop_miners_cooling_down`, `flop_miner_model_unknown` or a session error, stop and report it. Do not work around caps. Escrow a failed session left locked comes back on its own; `wayfinder_flop_status` shows when.
 - Never call FLOP to generate activity, and never suggest scheduling FLOP calls.
 
 ## Output

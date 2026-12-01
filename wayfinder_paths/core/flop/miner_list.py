@@ -116,6 +116,9 @@ def learned_minimum(account: str) -> int:
 
 
 def remember_minimum(account: str, raw: int) -> None:
-    minimums = dict(state.read_state().get("miner_minimums", {}))
-    minimums[account] = str(raw)
-    state.update_state(miner_minimums=minimums)
+    def change(current: dict[str, Any]) -> None:
+        minimums = dict(current.get("miner_minimums", {}))
+        minimums[account] = str(raw)
+        current["miner_minimums"] = minimums
+
+    state.mutate_state(change)

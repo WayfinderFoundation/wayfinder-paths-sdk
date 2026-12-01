@@ -1614,3 +1614,69 @@ def test_an_endpoint_that_is_not_https_is_never_probed():
     assert not asyncio.run(
         miner_wire.endpoint_answers("http://miner.example", transport=transport)
     )
+
+
+# ---- write-ahead record of the channel ------------------------------------------------
+
+
+async def test_the_channel_is_reported_before_its_open_is_sent_and_once_included(
+    chain, miner
+):
+    seen: list[tuple[session_module.ChannelOpening, list[str]]] = []
+
+    def on_open(opening):
+        seen.append((opening, chain.functions()))
+
+    result = await run(chain, miner, on_open=on_open)
+
+    (before, calls_before), (included, _) = seen
+    # Reported before anything was submitted, with the id the chain then assigned.
+    assert calls_before == [] and before.stage == "submitting"
+    assert before.channel_id == included.channel_id == result.channel_id
+    assert (before.miner, before.model, before.escrow) == (MINER_ADDRESS, MODEL, ESCROW)
+    assert included.stage == "included"
+    assert included.ack_deadline == chain.ack_deadline
+    assert included.opened_block is not None
+
+
+async def test_a_failing_write_ahead_record_stops_the_session_before_any_escrow(
+    chain, miner
+):
+    def on_open(opening):
+        raise OSError("disk full")
+
+    with pytest.raises(OSError):
+        await run(chain, miner, on_open=on_open)
+    assert chain.functions() == []
+
+
+async def test_a_failing_record_after_inclusion_does_not_abandon_the_channel(
+    chain, miner
+):
+    def on_open(opening):
+        if opening.stage == "included":
+            raise OSError("disk full")
+
+    result = await run(chain, miner, on_open=on_open)
+    assert result.settlement == "settled"
+
+
+async def test_a_session_error_says_whether_the_miner_acknowledged(chain, miner):
+    chain.acks = False
+    with pytest.raises(DirectSessionError) as unacknowledged:
+        await run(chain, miner)
+    assert unacknowledged.value.acknowledged is False
+
+
+async def test_a_failure_after_acknowledgement_is_marked_acknowledged(
+    chain, miner, enclave
+):
+    original = chain._force_open
+
+    def open_with_other_model(args, signer):
+        return original({**args, "model_hash": to_hex(bytes([3]) * 32)}, signer)
+
+    chain._force_open = open_with_other_model
+    with pytest.raises(DirectSessionError) as failure:
+        await run(chain, miner)
+    assert failure.value.acknowledged is True

@@ -234,19 +234,46 @@ def get_openai_credentials() -> dict[str, str | None]:
     }
 
 
+def _flop_miner(value: Any) -> dict[str, str | None]:
+    """One ``system.flop.miners`` entry: an endpoint string, or
+    ``{"endpoint": ..., "model": ...}``."""
+    if isinstance(value, str):
+        return {"endpoint": value, "model": None}
+    if isinstance(value, dict):
+        endpoint, model = value.get("endpoint"), value.get("model")
+        return {
+            "endpoint": endpoint if isinstance(endpoint, str) else "",
+            "model": model.strip()
+            if isinstance(model, str) and model.strip()
+            else None,
+        }
+    return {"endpoint": "", "model": None}
+
+
 def get_flop_config() -> dict[str, Any]:
     """FLOP settings from ``system.flop`` (env fallback).
 
-    ``miners`` maps a miner's FLOP address to the HTTPS endpoint it serves direct sessions
-    on. When set, inference uses only these miners; otherwise it uses the miners Wayfinder
-    lists. The default caps match the per-call and daily caps Wayfinder signs for.
+    ``miners`` maps a miner's FLOP address to ``{"endpoint", "model"}``: the HTTPS
+    endpoint it serves direct sessions on and the model it serves. The config may give
+    either that object or just the endpoint string, in which case ``model`` is None and
+    the miner is used only by calls that name a model. When set, inference uses only
+    these miners; otherwise it uses the miners Wayfinder lists. The default caps match
+    the per-call and daily caps Wayfinder signs for.
     """
     flop = CONFIG.get("system", {}).get("flop", {})
-    miners = dict(flop.get("miners") or {})
+    miners = {
+        str(address): _flop_miner(value)
+        for address, value in dict(flop.get("miners") or {}).items()
+    }
     env_miner = os.environ.get("FLOP_MINER_ADDRESS")
     env_endpoint = os.environ.get("FLOP_MINER_ENDPOINT")
     if env_miner and env_endpoint:
-        miners.setdefault(env_miner, env_endpoint)
+        miners.setdefault(
+            env_miner,
+            _flop_miner(
+                {"endpoint": env_endpoint, "model": os.environ.get("FLOP_MINER_MODEL")}
+            ),
+        )
     return {
         "rpc_url": flop.get("rpc_url") or os.environ.get("FLOP_RPC_URL"),
         "miners": miners,
