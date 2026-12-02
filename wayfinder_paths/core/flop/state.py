@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -21,6 +20,7 @@ try:
 except ImportError:  # pragma: no cover - not on POSIX: writes are not serialised
     fcntl = None  # type: ignore[assignment]
 
+from wayfinder_paths.runner.monitor_state import atomic_write_json
 from wayfinder_paths.runner.paths import find_repo_root
 
 MAX_ACTIVITY_ENTRIES = 200
@@ -28,11 +28,15 @@ MAX_ACTIVITY_ENTRIES = 200
 
 def state_dir() -> Path:
     override = os.environ.get("WAYFINDER_FLOP_STATE_DIR")
-    base = (
+    return (
         Path(override).expanduser()
         if override
         else find_repo_root() / ".wayfinder" / "flop"
     )
+
+
+def _writable_state_dir() -> Path:
+    base = state_dir()
     base.mkdir(parents=True, exist_ok=True)
     base.chmod(0o700)
     return base
@@ -50,12 +54,8 @@ def read_state() -> dict[str, Any]:
 
 
 def write_state(state: dict[str, Any]) -> None:
-    path = _state_path()
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name, suffix=".tmp")
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump(state, handle, indent=2, sort_keys=True)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    # The temporary file is created 0600 and keeps that mode when it replaces the state.
+    atomic_write_json(_writable_state_dir() / "state.json", state)
 
 
 @contextmanager
@@ -63,7 +63,7 @@ def _locked() -> Iterator[None]:
     if fcntl is None:
         yield
         return
-    path = state_dir() / "state.lock"
+    path = _writable_state_dir() / "state.lock"
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)

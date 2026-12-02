@@ -37,7 +37,10 @@ UNSEEN_GRACE_SECONDS = 15 * 60
 IN_SESSION_MAX_SECONDS = 30 * 60
 # Channels read per status report; recovery itself goes through all of them.
 MAX_DESCRIBED_CHANNELS = 20
-_REFUND_ATTRIBUTES = ("refunded", "agent_refund", "refund", "returned")
+# The ComputeChannel event fields that carry the escrow returned to the account:
+# `refunded` (ForceOpenExpired, TimedOutRefunded, DegradedRefunded) and
+# `agent_refunded` (UnrecoverableTranscriptVoided, AuditDataForfeited).
+_REFUND_ATTRIBUTES = ("refunded", "agent_refunded")
 
 # Channels whose session is running in this process right now.
 _live: set[str] = set()

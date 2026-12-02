@@ -36,9 +36,7 @@ from wayfinder_paths.core.flop.miner import (
     TurnReceipt,
     decode_text_turn_output,
     decode_turn_receipt,
-    encode_model_identity,
     encode_signed_frames,
-    encode_turn_receipt,
     from_hex,
     to_hex,
     validate_endpoint,
@@ -52,6 +50,10 @@ from wayfinder_paths.core.flop.session import (
     run_direct_session,
 )
 from wayfinder_paths.core.flop.signer import LocalFlopSigner
+from wayfinder_paths.tests.flop_miner_wire import (
+    encode_model_identity,
+    encode_turn_receipt,
+)
 
 MODEL = "qwen/qwen2.5-0.5b-instruct"
 IDENTITY = wire.ModelIdentity(
@@ -1680,3 +1682,131 @@ async def test_a_failure_after_acknowledgement_is_marked_acknowledged(
     with pytest.raises(DirectSessionError) as failure:
         await run(chain, miner)
     assert failure.value.acknowledged is True
+
+
+# ---- review fixes ---------------------------------------------------------------------
+
+
+async def test_a_forced_settlement_after_a_failure_reports_its_challenge_end(
+    chain, miner
+):
+    # The miner served and was verified, then failed the ack: the session posts the
+    # verified work, and the escrow's rest only returns through `finalize` after the
+    # challenge window, so the caller must learn when that window ends.
+    miner._ack = lambda payload: httpx.Response(500, json={"error": "boom"})
+
+    with pytest.raises(DirectSessionError) as failure:
+        await run(chain, miner)
+
+    assert failure.value.recovery == "force_settled"
+    assert chain.functions() == ["force_open", "force_settle"]
+    [posted] = [
+        event
+        for events in chain.events.values()
+        for event in events
+        if event["event_id"] == "SettlementPosted"
+    ]
+    assert failure.value.challenge_end == posted["attributes"]["challenge_end"]
+
+
+def _sleep_at_most(chain: FakeChain, polls: int):
+    """`chain.sleep`, failing the test instead of polling forever."""
+    count = 0
+
+    async def sleep(seconds: float) -> None:
+        nonlocal count
+        count += 1
+        if count > polls:
+            pytest.fail("the session kept polling a channel nobody will close")
+        await chain.sleep(seconds)
+
+    return sleep
+
+
+async def test_an_open_whose_event_is_never_finalized_is_still_refunded(chain, miner):
+    # The open is included (its event names the ack deadline) but its event never shows
+    # in a finalized block: the refund still has a deadline to wait for.
+    chain.acks = False
+    read_events = chain.events_at
+
+    async def events_without_the_open(block_number: int):
+        return [
+            e
+            for e in await read_events(block_number)
+            if e["event_id"] != "ForceOpenRequested"
+        ]
+
+    chain.events_at = events_without_the_open
+
+    with pytest.raises(DirectSessionError, match="was not finalized") as failure:
+        await run(chain, miner, sleep=_sleep_at_most(chain, 500))
+
+    assert failure.value.recovery == "refunded"
+    assert chain.functions() == ["force_open", "expire_force_open"]
+
+
+async def test_an_open_event_without_an_ack_deadline_waits_out_the_lifetime(
+    chain, miner
+):
+    chain.acks = False
+    original = chain._force_open
+
+    def open_without_deadline(args, signer):
+        submitted = original(args, signer)
+        submitted.events[0]["attributes"].pop("ack_deadline")
+        return submitted
+
+    chain._force_open = open_without_deadline
+
+    with pytest.raises(
+        DirectSessionError, match="acknowledgement timed out"
+    ) as failure:
+        await run(chain, miner, sleep=_sleep_at_most(chain, 500))
+
+    assert failure.value.recovery == "refunded"
+    assert chain.functions() == ["force_open", "expire_force_open"]
+    # Without the deadline, the channel's lifetime (120 blocks) bounds the wait.
+    assert chain.block > START_BLOCK + 120
+
+
+async def test_every_request_signs_the_path_it_is_sent_to():
+    # An endpoint with a base path: the miner sees, and checks the signature over,
+    # the whole request path for every call, GET and POST alike.
+    key = SessionKey(bytes([5]) * 32)
+    checked: list[tuple[str, bool]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "x-flop-signature" not in request.headers:
+            return httpx.Response(401, headers={CHALLENGE_HEADER: "5c" * 32})
+        headers = request.headers
+        message = wire.session_request_message(
+            headers["x-flop-channel"],
+            request.method,
+            request.url.path,
+            request.content.decode(),
+            headers["x-flop-timestamp"],
+            headers["x-flop-nonce"],
+            headers["x-flop-challenge"],
+        )
+        signed = sr25519.verify(
+            from_hex(headers["x-flop-signature"], 64), message, key.public_key
+        )
+        checked.append((request.url.path, signed))
+        return httpx.Response(500, text="stop here")
+
+    endpoint = MinerEndpoint(
+        "https://miner.example/flop/", transport=httpx.MockTransport(handler)
+    )
+    session = endpoint.session(CHANNEL, key)
+    with pytest.raises(MinerError):
+        await session.info()
+    with pytest.raises(MinerError):
+        await session.open(bytes(32))
+    with pytest.raises(MinerError):
+        await session.turn(TURN_INPUT)
+
+    assert checked == [
+        ("/flop/session/info", True),
+        ("/flop/session/open", True),
+        ("/flop/session/turn", True),
+    ]

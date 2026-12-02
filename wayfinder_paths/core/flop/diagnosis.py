@@ -10,22 +10,8 @@ from __future__ import annotations
 
 from typing import Any
 
-import httpx
-
-from wayfinder_paths.core.clients.FlopClient import FLOP_CLIENT
 from wayfinder_paths.core.flop import faucet, miner_list, spend, state
-from wayfinder_paths.core.flop.account import raw_to_flop
-
-# Kept free for fees by the faucet job; a session can escrow the rest.
-FEE_RESERVE_RAW = 3 * 10**17  # jobs.SPEND_RESERVE_RAW
-
-
-def _raw(value: Any) -> int | None:
-    if isinstance(value, int) and value >= 0:
-        return value
-    if isinstance(value, str) and value.isdigit():
-        return int(value)
-    return None
+from wayfinder_paths.core.flop.account import parse_uint, raw_to_flop
 
 
 async def cheapest_miner_minimum_raw() -> int | None:
@@ -39,21 +25,25 @@ async def cheapest_miner_minimum_raw() -> int | None:
     return min(known) if known else None
 
 
-async def diagnose(account: dict[str, Any], balance_raw: int | None) -> dict[str, Any]:
+async def diagnose(
+    account: dict[str, Any],
+    balance_raw: int | None,
+    activity: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """`activity` is the account's activity already fetched from the backend ({} when
+    it could not be read); without it, it is fetched here."""
     address = account["flop_address"]
-    try:
-        activity = await FLOP_CLIENT.get_activity(limit=20)
-    except (httpx.HTTPError, ValueError):
-        activity = {}
-    channels = [c for c in activity.get("channels") or [] if isinstance(c, dict)]
-    claims = activity.get("faucet") or {}
-    last_claim_ms = claims.get("last_claim_at")
+    if activity is None:
+        activity = await spend.account_activity()
+    channels = spend.channels_in(activity)
+    claims = activity.get("faucet")
+    claims = claims if isinstance(claims, dict) else {}
 
     minimum = await cheapest_miner_minimum_raw()
     limits = account.get("limits") or {}
-    daily = _raw(limits.get("daily"))
-    per_call = _raw(limits.get("per_call"))
-    held = _raw(account.get("spent_today"))
+    daily = parse_uint(limits.get("daily"))
+    per_call = parse_uint(limits.get("per_call"))
+    held = parse_uint(account.get("spent_today"))
     daily_left = (
         max(0, daily - held) if daily is not None and held is not None else None
     )
@@ -61,7 +51,7 @@ async def diagnose(account: dict[str, Any], balance_raw: int | None) -> dict[str
     # What one session could escrow now: the balance after the fee reserve, within
     # what the daily limit has left and the per-call cap.
     caps = {
-        "balance": max(0, balance_raw - FEE_RESERVE_RAW)
+        "balance": max(0, balance_raw - spend.FEE_RESERVE_RAW)
         if balance_raw is not None
         else None,
         "daily_limit_left": daily_left,
@@ -107,9 +97,7 @@ async def diagnose(account: dict[str, Any], balance_raw: int | None) -> dict[str
             "last_grant_at": record.get("last_grant_at"),
             # From the backend: when it last signed a claim for this account, from any
             # box or the browser. No signed claim means the faucet was not asked.
-            "last_claim_signed_at": int(last_claim_ms) // 1000
-            if last_claim_ms
-            else None,
+            "last_claim_signed_at": spend.seconds_from_ms(claims.get("last_claim_at")),
             "claims_signed_24h": claims.get("claims_24h"),
         },
         "last_paid_session_at": spend.last_paid_at(channels),

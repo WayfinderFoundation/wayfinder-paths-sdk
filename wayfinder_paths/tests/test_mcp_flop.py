@@ -2,12 +2,15 @@
 
 import asyncio
 import os
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from substrateinterface.exceptions import SubstrateRequestException
+from websocket import WebSocketConnectionClosedException
 
 from wayfinder_paths.core import config
 from wayfinder_paths.core.flop import (
@@ -63,6 +66,14 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(
         service.FLOP_CLIENT, "get_activity", AsyncMock(return_value={"channels": []})
     )
+
+
+def _cooling_until(account, now=None):
+    """When `account`'s cooldown ends, or None when it may be used now."""
+    record = (state.read_state().get("miner_health") or {}).get(account) or {}
+    until = int(record.get("cooldown_until") or 0)
+    current = int(now if now is not None else time.time())
+    return until if until > current else None
 
 
 def _set_flop_config(monkeypatch, **flop):
@@ -1028,7 +1039,7 @@ def test_any_other_session_failure_is_not_retried_on_another_miner(monkeypatch):
     assert session.await_count == 1
 
 
-def test_default_caps_match_what_wayfinder_signs_for():
+def test_default_caps_are_5_flop_a_call_and_50_a_day():
     flop = config.get_flop_config()
     assert (flop["per_call_flop"], flop["daily_flop"]) == ("5", "50")
 
@@ -1579,19 +1590,19 @@ def test_a_miner_cools_down_after_a_failure_longer_each_time_up_to_a_day():
     hours = []
     for _ in range(4):
         health.record_failure(MINER, health.NO_ACK, now=now)
-        hours.append((health.cooling_until(MINER, now=now) - now) // 3600)
+        hours.append((_cooling_until(MINER, now=now) - now) // 3600)
     assert hours == [6, 12, 24, 24]
-    assert health.cooling_until(MINER, now=now + 25 * 3600) is None
+    assert _cooling_until(MINER, now=now + 25 * 3600) is None
     health.record_success(MINER, now=now)
-    assert health.cooling_until(MINER, now=now) is None
+    assert _cooling_until(MINER, now=now) is None
     health.record_failure(MINER, health.SESSION_FAILED, now=now)
-    assert health.cooling_until(MINER, now=now) == now + 6 * 3600
+    assert _cooling_until(MINER, now=now) == now + 6 * 3600
 
 
 @pytest.mark.parametrize("kind", [health.PRICE_REFUSED, health.ENDPOINT_DOWN])
 def test_a_price_refusal_or_unanswered_endpoint_does_not_cool_a_miner_down(kind):
     health.record_failure(MINER, kind)
-    assert health.cooling_until(MINER) is None
+    assert _cooling_until(MINER) is None
     assert health.summary()["failures"][kind] == 1
 
 
@@ -1678,7 +1689,7 @@ def test_an_endpoint_that_does_not_answer_is_counted(monkeypatch):
     asyncio.run(jobs.collect_faucet_grant())
     record = state.read_state()["miner_health"][MINER]
     assert record["failures"] == {"endpoint_down": 1}
-    assert health.cooling_until(MINER) is None
+    assert _cooling_until(MINER) is None
 
 
 # ---- the model a configured miner serves --------------------------------------------
@@ -1943,3 +1954,150 @@ def test_diagnosis_without_a_daily_limit(monkeypatch):
     assert out["account_daily_limit"]["used_today_flop"] == "63"
     # Only the per-call cap limits a session now.
     assert (out["spendable_flop"], out["spendable_limited_by"]) == ("5", "per_call_cap")
+
+
+# ---- review fixes ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("cap", ["-0.5", "-1.5", "abc", "0.0000000000000000001"])
+def test_a_spend_cap_that_is_not_a_flop_amount_is_refused(monkeypatch, cap):
+    _set_flop_config(monkeypatch, miners=CONFIGURED)
+    _fake_chain(monkeypatch)
+    session = AsyncMock(return_value=_session_result())
+    monkeypatch.setattr(service, "run_direct_session", session)
+    for result in (
+        asyncio.run(tools.flop_estimate(max_cost_flop=cap)),
+        asyncio.run(tools.flop_infer("ping", max_cost_flop=cap)),
+    ):
+        assert result["error"]["code"] == "invalid_argument"
+        assert "max_cost_flop" in result["error"]["message"]
+    session.assert_not_awaited()
+
+
+def test_a_configured_cap_that_is_not_a_flop_amount_is_reported(monkeypatch):
+    _set_flop_config(monkeypatch, miners=CONFIGURED, per_call_flop="-1")
+    result = asyncio.run(tools.flop_estimate())
+    assert result["error"]["code"] == "flop_invalid_config"
+    assert "per_call_flop" in result["error"]["message"]
+
+
+def test_a_listed_minimum_given_as_a_small_float_is_kept(monkeypatch):
+    _serve_list(monkeypatch, _listed(MINER, min_escrow_flop=1e-05))
+    [listed] = asyncio.run(miner_list.listed_miners())
+    assert listed.min_escrow_raw == 10**13
+
+
+def test_a_listed_negative_minimum_drops_the_miner(monkeypatch):
+    _serve_list(monkeypatch, _listed(MINER, min_escrow_flop="-0.5"))
+    assert asyncio.run(miner_list.listed_miners()) == []
+
+
+def test_a_forced_settlement_after_a_failure_waits_for_its_challenge_window(
+    monkeypatch,
+):
+    # The session force-settled after the miner failed it: the escrow's rest returns
+    # only through `finalize` after the challenge window, so recovery waits for it
+    # instead of sending a `finalize` the chain refuses (and charges a fee for).
+    _set_flop_config(monkeypatch, miners=CONFIGURED)
+    _fake_chain(monkeypatch)
+    failure = DirectSessionError(
+        "miner failed after the turn",
+        bytes.fromhex("ab" * 32),
+        recovery="force_settled",
+        challenge_end=1_300,
+    )
+    monkeypatch.setattr(service, "run_direct_session", AsyncMock(side_effect=failure))
+    asyncio.run(tools.flop_infer("ping"))
+    entry = recovery.pending_channels()[CHANNEL]
+    assert (entry["reason"], entry["challenge_end"]) == ("force_settled", 1_300)
+
+    chain = _chain_with("Settling", block=1_200)
+    [outcome] = asyncio.run(recovery.recover_channels(chain, SimpleNamespace()))
+    assert outcome["outcome"] == "waiting"
+    assert outcome["recoverable_at_block"] == 1_301
+    chain.submit.assert_not_awaited()
+
+
+def test_a_notice_recorded_meanwhile_is_kept(monkeypatch):
+    # Another run records a notice while this one is still sending its own: both stay
+    # recorded, so neither is sent twice.
+    async def notify(title, message):
+        state.mutate_state(
+            lambda current: current.update(notices={"testnet_inference": 1})
+        )
+
+    monkeypatch.setattr(jobs.NOTIFY_CLIENT, "notify", notify)
+    now = ACCOUNT["session_expires_at"] - 3600
+    assert asyncio.run(jobs.send_due_notices(ACCOUNT, 5 * 10**18, now=now)) == [
+        "session"
+    ]
+    assert state.read_state()["notices"] == {
+        "testnet_inference": 1,
+        "session": ACCOUNT["session_expires_at"],
+    }
+
+
+@pytest.mark.parametrize(("limit", "sent"), [(0, 1), (-5, 1), (500, 50), (7, 7)])
+def test_activity_limit_is_clamped(monkeypatch, limit, sent):
+    get_activity = AsyncMock(return_value={"channels": []})
+    monkeypatch.setattr(tools.FLOP_CLIENT, "get_activity", get_activity)
+    for n in range(60):
+        state.record_activity({"kind": "inference", "n": n})
+    result = asyncio.run(tools.flop_activity(limit=limit))
+    assert get_activity.await_args.kwargs["limit"] == sent
+    assert len(result["result"]["inferences"]) == sent
+
+
+def test_activity_ignores_a_garbled_balance(monkeypatch):
+    monkeypatch.setattr(
+        tools.FLOP_CLIENT,
+        "get_activity",
+        AsyncMock(return_value={"channels": [], "balance": {"free": "²"}}),
+    )
+    assert asyncio.run(tools.flop_activity())["result"]["balance_flop"] is None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        WebSocketConnectionClosedException("socket closed"),
+        SubstrateRequestException("node refused"),
+        ConnectionResetError("reset"),
+    ],
+    ids=type,
+)
+def test_status_reports_a_balance_the_node_could_not_give(monkeypatch, error):
+    _fake_chain(monkeypatch, balance=AsyncMock(side_effect=error))
+    monkeypatch.setattr(jobs, "ensure_faucet_job", lambda: {"scheduled": True})
+    result = asyncio.run(tools.flop_status())
+    assert result["ok"], result
+    assert result["result"]["balance_flop"] is None
+    assert result["result"]["balance_error"]
+
+
+def test_status_reads_the_account_activity_once(monkeypatch):
+    state.update_state(
+        faucet={ADDRESS: {"spend_required_since": 1_000, "last_refusal": "x"}}
+    )
+    get_activity = AsyncMock(return_value={"channels": []})
+    monkeypatch.setattr(service.FLOP_CLIENT, "get_activity", get_activity)
+    _fake_chain(
+        monkeypatch,
+        balance=AsyncMock(return_value=SimpleNamespace(free=FLOP, reserved=0)),
+    )
+    monkeypatch.setattr(jobs, "ensure_faucet_job", lambda: {"scheduled": True})
+    result = asyncio.run(tools.flop_status())
+    assert result["result"]["faucet_waiting_for_spend"] is True
+    assert get_activity.await_count == 1
+
+
+@pytest.mark.parametrize("body", [["not", "an", "object"], "text", 3])
+def test_a_backend_refusal_that_is_not_an_object_keeps_its_status(monkeypatch, body):
+    monkeypatch.setattr(
+        service.FLOP_CLIENT,
+        "get_account",
+        AsyncMock(side_effect=_http_error(502, body)),
+    )
+    result = asyncio.run(tools.flop_status())
+    assert result["error"]["code"] == "http_502"
+    assert result["error"]["message"] == "HTTP 502"

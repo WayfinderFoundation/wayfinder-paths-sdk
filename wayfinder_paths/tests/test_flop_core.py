@@ -828,3 +828,105 @@ def test_a_transaction_the_node_gives_up_on_ends_the_wait(status, says):
     node = _WatchingNode(["ready", status, {"inBlock": "0xnever"}])
     with pytest.raises(FlopChainError, match=says):
         _submit_and_wait_for_inclusion(node, _Extrinsic())
+
+
+# ---- review fixes ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("amount", "raw"),
+    [
+        (1e-05, 10**13),
+        (0.1, 10**17),
+        ("1.000000000000000000000", 10**18),
+        (" 2.25 ", 225 * 10**16),
+        (3, 3 * 10**18),
+    ],
+)
+def test_flop_amounts_in_any_form_convert_exactly(amount, raw):
+    assert account.flop_to_raw(amount) == raw
+
+
+@pytest.mark.parametrize(
+    "amount", ["-0.5", "-1.5", -1, "inf", "nan", "abc", "", True, None, "1e40"]
+)
+def test_flop_amounts_that_are_not_non_negative_numbers_are_refused(amount):
+    with pytest.raises(ValueError):
+        account.flop_to_raw(amount)
+
+
+def test_negative_raw_amounts_are_written_with_their_sign():
+    assert account.raw_to_flop(-1) == "-0.000000000000000001"
+    assert account.raw_to_flop(-15 * 10**17) == "-1.5"
+
+
+@pytest.mark.parametrize(
+    ("value", "parsed"),
+    [(0, 0), (12, 12), ("12", 12), ("²", None), ("-1", None), (" 1", None)]
+    + [(True, None), (-3, None), ("", None), (1.0, None)],
+)
+def test_unsigned_integers_are_parsed_strictly(value, parsed):
+    assert account.parse_uint(value) == parsed
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "retry_at"),
+    [
+        ("120", 60_120),
+        ("Thu, 01 Jan 1970 16:42:00 GMT", 60_120),
+        ("inf", 60_000 + faucet.MAX_RETRY_AFTER_SECONDS),
+        ("1e30", 60_000 + faucet.MAX_RETRY_AFTER_SECONDS),
+        ("-5", 60_000),
+        ("soon", 60_000 + faucet.BUSY_HOLD_SECONDS),
+    ],
+)
+def test_a_retry_after_is_read_as_seconds_or_a_date_and_clamped(
+    monkeypatch, retry_after, retry_at
+):
+    signer = _CountingSigner(bytes([15]) * 32)
+
+    def busy(body, request):
+        response = _busy(body, request)
+        response.headers["Retry-After"] = retry_after
+        return response
+
+    _testnet_faucet(monkeypatch, busy)
+    result = asyncio.run(faucet.collect_if_due(signer, TESTNET, now=60_000))
+    assert result.reason == "faucet_busy" and result.retry_at == retry_at
+
+
+@pytest.mark.parametrize("amount", ["lots", None, "nan", -1])
+def test_a_grant_with_an_unreadable_amount_is_still_a_grant(monkeypatch, amount):
+    signer = _CountingSigner(bytes([16]) * 32)
+
+    def answer(body, request):
+        return httpx.Response(
+            200,
+            json={"success": True, "amount": amount, "status": "finalized"},
+        )
+
+    _testnet_faucet(monkeypatch, answer)
+    result = asyncio.run(faucet.collect_if_due(signer, TESTNET, now=70_000))
+    assert result.granted and result.amount_flop is None
+
+
+def test_faucet_records_are_changed_under_the_state_lock(monkeypatch, paid_on_chain):
+    # Every faucet write is a locked read-modify-write of the address's record, so a
+    # write made by another process in between is never lost.
+    def unlocked(**sections):
+        pytest.fail("faucet state was written without the lock")
+
+    monkeypatch.setattr(state, "update_state", unlocked)
+    signer = _CountingSigner(bytes([17]) * 32)
+    _testnet_faucet(
+        monkeypatch,
+        lambda body, request: httpx.Response(
+            403, json={"success": False, "reason": "agent_spend_missing"}
+        ),
+    )
+    asyncio.run(faucet.collect_if_due(signer, TESTNET, now=30_000))
+    assert faucet.waiting_for_spend(signer.address)
+    paid_on_chain["at"] = 31_000
+    assert not asyncio.run(faucet.still_waiting_for_spend(signer.address))
+    record = state.read_state()["faucet"][signer.address]
+    assert record["last_paid_at"] == 31_000 and record["pending_claim"] is None

@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from wayfinder_paths.core.flop.account import parse_uint
 from wayfinder_paths.core.flop.wire import (
     LeafVersion,
     ModelIdentity,
@@ -120,13 +121,10 @@ def from_hex(value: Any, size: int | None = None) -> bytes:
 
 
 def _uint(value: Any) -> int:
-    if isinstance(value, bool):
+    parsed = parse_uint(value)
+    if parsed is None:
         raise ValueError("expected an unsigned integer")
-    if isinstance(value, int) and value >= 0:
-        return value
-    if isinstance(value, str) and value.isascii() and value.isdigit():
-        return int(value)
-    raise ValueError("expected an unsigned integer")
+    return parsed
 
 
 def _text(value: Any) -> str:
@@ -212,19 +210,6 @@ class TurnReceipt:
         raise ValueError("partial provider evidence")
 
 
-def encode_model_identity(identity: ModelIdentity) -> dict[str, Any]:
-    return {
-        "requestedSlug": identity.requested_slug,
-        "registryModel": identity.registry_model,
-        "registryVersion": identity.registry_version,
-        "modelHash": to_hex(identity.model_hash),
-        "precision": identity.precision,
-        "decodePolicyHash": to_hex(identity.decode_policy_hash),
-        "measuredRoot": to_hex(identity.measured_root),
-        "backendModelName": identity.backend_model_name,
-    }
-
-
 def decode_model_identity(wire: Any) -> ModelIdentity:
     precision = wire["precision"]
     if isinstance(precision, bool) or not isinstance(precision, int):
@@ -240,37 +225,6 @@ def decode_model_identity(wire: Any) -> ModelIdentity:
         # The reference hashes an absent name as the empty string.
         backend_model_name=_text(wire.get("backendModelName", "")),
     )
-
-
-def encode_turn_receipt(receipt: TurnReceipt) -> dict[str, Any]:
-    wire: dict[str, Any] = {
-        "leafVersion": receipt.leaf_version.name,
-        "turnIndex": receipt.turn_index,
-        "hIn": to_hex(receipt.h_in),
-        "hOut": to_hex(receipt.h_out),
-        "output": to_hex(receipt.output),
-        "gN": str(receipt.g_n),
-        "minerRecvMs": str(receipt.miner_recv_ms),
-        "minerDoneMs": str(receipt.miner_done_ms),
-        "latencyMs": str(receipt.latency_ms),
-        "enclaveSig": to_hex(receipt.enclave_sig),
-        "runningRoot": to_hex(receipt.running_root),
-    }
-    if receipt.decode_policy_hash is not None:
-        wire["decodePolicyHash"] = to_hex(receipt.decode_policy_hash)
-    if receipt.prompt_tokens is not None:
-        wire["promptTokens"] = str(receipt.prompt_tokens)
-    if receipt.completion_tokens is not None:
-        wire["completionTokens"] = str(receipt.completion_tokens)
-    if receipt.finish_reason is not None:
-        wire["finishReason"] = receipt.finish_reason
-    if receipt.model_identity is not None:
-        wire["modelIdentity"] = encode_model_identity(receipt.model_identity)
-    if receipt.h_ids is not None:
-        wire["hIds"] = to_hex(receipt.h_ids)
-    if receipt.toploc_commitment_hash is not None:
-        wire["toplocCommitmentHash"] = to_hex(receipt.toploc_commitment_hash)
-    return wire
 
 
 def decode_turn_receipt(wire: Any) -> TurnReceipt:
@@ -542,6 +496,18 @@ def _refuse_unsafe(response: httpx.Response) -> None:
         raise MinerError("miner response uses an unsupported content encoding")
 
 
+async def _probe(endpoint: MinerEndpoint) -> httpx.Response:
+    """An unsigned `GET /session/info`. Only its status and headers are used; the body is
+    never read."""
+    async with (
+        asyncio.timeout(PROBE_TIMEOUT_SECONDS),
+        endpoint.client(PROBE_TIMEOUT_SECONDS) as client,
+        client.stream("GET", endpoint.base_url + "/session/info") as response,
+    ):
+        _refuse_unsafe(response)
+        return response
+
+
 async def endpoint_answers(
     endpoint: str, *, transport: httpx.AsyncBaseTransport | None = None
 ) -> bool:
@@ -552,22 +518,10 @@ async def endpoint_answers(
     a redirect, a server error or no answer at all means there is no miner there.
     """
     try:
-        target = MinerEndpoint(endpoint, transport=transport)
-    except ValueError:
+        response = await _probe(MinerEndpoint(endpoint, transport=transport))
+    except (ValueError, TimeoutError, httpx.HTTPError, MinerError):
         return False
-    try:
-        async with (
-            asyncio.timeout(PROBE_TIMEOUT_SECONDS),
-            target.client(PROBE_TIMEOUT_SECONDS) as client,
-        ):
-            response = await client.get(target.base_url + "/session/info")
-    except (TimeoutError, httpx.HTTPError):
-        return False
-    return (
-        not response.is_redirect
-        and response.status_code < 500
-        and bool(response.headers.get(CHALLENGE_HEADER))
-    )
+    return response.status_code < 500 and bool(response.headers.get(CHALLENGE_HEADER))
 
 
 class MinerEndpoint:
@@ -613,6 +567,9 @@ class MinerSession:
         self._challenge: str | None = None
 
     def _signed(self, method: str, path: str, body: str) -> dict[str, str]:
+        """Headers that sign a request to `path` (relative to the endpoint). The signed
+        path is the request URL's whole path, including any prefix the endpoint has, as
+        the reference client signs it."""
         if not self._challenge:
             raise MinerError(
                 "miner did not advertise a session authentication challenge"
@@ -621,7 +578,7 @@ class MinerSession:
             self._key,
             self._channel_id,
             method,
-            path,
+            urlparse(self._endpoint.base_url + path).path,
             body,
             self._challenge,
             timestamp_ms=self._now_ms(),
@@ -663,8 +620,7 @@ class MinerSession:
         body = compact_json(payload)
         headers = {
             "Content-Type": "application/json",
-            # The reference signs the URL's whole path here, including any base prefix.
-            **self._signed("POST", urlparse(url).path, body),
+            **self._signed("POST", path, body),
         }
         response, raw = await self._exchange(
             "POST", path, headers=headers, body=body, timeout=timeout
@@ -680,17 +636,13 @@ class MinerSession:
 
     async def _probe_challenge(self) -> str | None:
         """An unauthenticated request whose only use is the challenge header it returns."""
-        url = self._endpoint.base_url + "/session/info"
         try:
-            async with (
-                asyncio.timeout(PROBE_TIMEOUT_SECONDS),
-                self._endpoint.client(PROBE_TIMEOUT_SECONDS) as client,
-                client.stream("GET", url) as response,
-            ):
-                _refuse_unsafe(response)
-                return response.headers.get(CHALLENGE_HEADER) or None
+            response = await _probe(self._endpoint)
         except (TimeoutError, httpx.TimeoutException) as error:
-            raise MinerTimeoutError(f"{url} timed out") from error
+            raise MinerTimeoutError(
+                f"{self._endpoint.base_url}/session/info timed out"
+            ) from error
+        return response.headers.get(CHALLENGE_HEADER) or None
 
     async def info(self) -> MinerSessionInfo:
         self._challenge = await self._probe_challenge()

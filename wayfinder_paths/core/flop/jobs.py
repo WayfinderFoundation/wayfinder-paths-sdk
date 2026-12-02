@@ -14,7 +14,7 @@ import httpx
 
 from wayfinder_paths.core.clients.FlopClient import FLOP_CLIENT
 from wayfinder_paths.core.clients.NotifyClient import NOTIFY_CLIENT
-from wayfinder_paths.core.flop import faucet, health, recovery, service, state
+from wayfinder_paths.core.flop import faucet, health, recovery, service, spend, state
 from wayfinder_paths.core.flop.account import RAW_PER_FLOP
 from wayfinder_paths.core.flop.chain import FlopChain
 from wayfinder_paths.mcp.state.runs import runs_root
@@ -33,8 +33,6 @@ FAUCET_JOB_TIMEOUT_SECONDS = 50 * 60
 SESSION_WARNING_SECONDS = 24 * 3600
 LOW_BALANCE_RAW = RAW_PER_FLOP
 LOW_BALANCE_NOTICE_SECONDS = 3 * 24 * 3600
-# Never spent: it pays the fees of opening and closing channels and of recovering one.
-SPEND_RESERVE_RAW = 3 * RAW_PER_FLOP // 10
 MAX_SPEND_SESSIONS_PER_RUN = 5
 MAX_SPEND_FAILURES_IN_A_ROW = 2
 # No new session starts after this much of a run, so a run ends well inside its timeout.
@@ -58,22 +56,6 @@ BACKEND_SIGN_STOPS = {
 }
 
 
-def backend_refusal(exc: httpx.HTTPStatusError) -> dict[str, Any]:
-    """The backend's refusal as {status, code, error}: its JSON body names why (for
-    example code "flop_limit_exceeded" on a 403), which the HTTP status alone does not."""
-    try:
-        body = exc.response.json()
-    except ValueError:
-        body = {}
-    if not isinstance(body, dict):
-        body = {}
-    return {
-        "status": exc.response.status_code,
-        "code": str(body.get("code") or f"http_{exc.response.status_code}"),
-        "error": str(body.get("error") or "")[:200],
-    }
-
-
 SPEND_STOPS = {
     "flop_daily_cap_reached": "daily_cap_reached",
     "flop_no_miner_endpoint": "no_miner",
@@ -84,6 +66,7 @@ SPEND_STOPS = {
     "flop_miners_cooling_down": "miners_cooling_down",
     "flop_miner_minimum_above_cap": "balance_below_miner_minimum",
     "flop_no_ready_miner": "no_ready_miner",
+    "flop_invalid_config": "invalid_config",
 }
 
 _FAUCET_SCRIPT = '''"""Collects the daily FLOP faucet grant for this box's FLOP account, closes out any
@@ -107,12 +90,7 @@ async def collect_faucet_grant() -> dict[str, Any]:
         return {"granted": False, "reason": "flop_not_connected"}
     network = service.network_for(account)
     signer = service.signer_for(account)
-    try:
-        result = await faucet.collect_if_due(signer, network)
-    except (httpx.HTTPError, ValueError, faucet.FaucetIdentityError) as exc:
-        result = faucet.FaucetResult(
-            granted=False, reason="faucet_unavailable", message=str(exc)[:200]
-        )
+    result = await faucet.collect_or_report(signer, network)
     outcome: dict[str, Any] = {
         "address": account["flop_address"],
         "network": network.name,
@@ -156,7 +134,7 @@ async def spend_testnet_grant(
     address: str,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """Spend the testnet balance above SPEND_RESERVE_RAW on inference.
+    """Spend the testnet balance above spend.FEE_RESERVE_RAW on inference.
 
     The testnet faucet sends the next grant only after the last one has been spent on
     inference, so each run buys small turns, each escrowing as much as the per-call cap
@@ -177,7 +155,7 @@ async def spend_testnet_grant(
         if turn and clock() - started >= SPEND_RUN_SECONDS:
             reason = "run_time_used"
             break
-        budget_raw = balance_raw - SPEND_RESERVE_RAW
+        budget_raw = balance_raw - spend.FEE_RESERVE_RAW
         if budget_raw <= 0:
             reason = "balance_at_reserve"
             break
@@ -195,7 +173,7 @@ async def spend_testnet_grant(
                 break
             failure: dict[str, Any] = {"reason": exc.code, "error": str(exc)[:200]}
         except httpx.HTTPStatusError as exc:
-            refusal = backend_refusal(exc)
+            refusal = service.backend_refusal(exc)
             if refusal["code"] in BACKEND_SIGN_STOPS:
                 reason = BACKEND_SIGN_STOPS[refusal["code"]]
                 failures.append({"reason": refusal["code"], **refusal})
@@ -261,7 +239,7 @@ async def send_due_notices(
 ) -> list[str]:
     """Tell the user, once, about the things only they can act on."""
     current = int(now if now is not None else time.time())
-    sent = dict(state.read_state().get("notices", {}))
+    sent = state.read_state().get("notices") or {}
     due: list[tuple[str, int, str, str]] = []
     # Said only once the agent has actually bought inference: miners and models on
     # chain are not enough while no miner endpoint can be reached.
@@ -306,17 +284,23 @@ async def send_due_notices(
                 "once a day when one is due.",
             )
         )
-    delivered: list[str] = []
+    delivered: dict[str, Any] = {}
     for kind, marker, title, message in due:
         try:
             await NOTIFY_CLIENT.notify(title, message)
         except httpx.HTTPError:
             continue
-        sent[kind] = marker
-        delivered.append(kind)
+        delivered[kind] = marker
+
+    def record(current_state: dict[str, Any]) -> None:
+        current_state["notices"] = {
+            **(current_state.get("notices") or {}),
+            **delivered,
+        }
+
     if delivered:
-        state.update_state(notices=sent)
-    return delivered
+        state.mutate_state(record)
+    return list(delivered)
 
 
 def run_faucet_job() -> None:
