@@ -8,6 +8,7 @@ import httpx
 from wayfinder_paths.core.clients.FlopClient import FLOP_CLIENT
 from wayfinder_paths.core.config import get_flop_config
 from wayfinder_paths.core.flop import (
+    diagnosis,
     faucet,
     health,
     jobs,
@@ -97,6 +98,12 @@ async def flop_status() -> dict:
     each comes back (it is reclaimed automatically; flop_recover does it now).
     `miner_health` counts how miners have served this box and lists the ones passed
     over while cooling down after a failed session.
+
+    `diagnosis` is what to explain problems from: whether the balance can fund a
+    session at the cheapest miner's minimum, how much of the account's daily signing
+    limit is left (failed attempts count), and whether "waiting for spend" is this
+    box's own record or a faucet answer (`last_claim_signed_at` is when a claim was
+    last actually sent to be signed, from anywhere). Times are epoch seconds.
     """
     try:
         account = await FLOP_CLIENT.get_account()
@@ -142,6 +149,9 @@ async def flop_status() -> dict:
             "pending_channels": len(recovery.pending_channels()),
             "locked_escrow": locked,
             "miner_health": health.summary(),
+            "diagnosis": await diagnosis.diagnose(
+                account, balance.free if balance else None
+            ),
         }
     )
 

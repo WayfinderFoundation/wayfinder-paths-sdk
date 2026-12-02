@@ -532,6 +532,16 @@ FLOP is a separate network that sells AI inference for its own token; Wayfinder 
 - The faucet sends the next grant only after the last one has been spent on inference; the hourly job asks again once the account has paid for a session, from this Shell or anywhere else. Don't open a session only to unlock the faucet: if `wayfinder_flop_status` shows `faucet_waiting_for_spend` and the balance is below what miners ask for a session, tell the user rather than trying.
 - A failed session can leave FLOP escrowed in a channel for a few minutes. It is reclaimed automatically (on the next FLOP call and by the hourly job); `wayfinder_flop_status` shows `locked_escrow` with when each channel's FLOP returns, and `wayfinder_flop_recover` reclaims what is due now. Tell the user about locked escrow when they ask about their FLOP balance.
 
+#### Diagnosing FLOP problems
+
+When the user asks why their FLOP balance changed, why no faucet grant came, or why FLOP calls fail, call `wayfinder_flop_status` and `wayfinder_flop_activity` first and explain from what they return. Say where each fact comes from (the chain, Wayfinder's backend, or this Shell's own record), and don't guess past it.
+
+- **Balance went down:** every session costs chain fees, including ones that end refunded (a miner that never answers, or answers 503). `wayfinder_flop_activity` lists each session with its outcome; a paid session costs its whole escrow. The faucet job's spend-down opens these sessions on its own each hour, so name it when its sessions explain the drop.
+- **"Waiting for spend" is not a faucet answer.** `diagnosis.faucet.waiting_source` says when it is this Shell's own record of an earlier refusal. While it stands the job does not ask the faucet at all, so never report "the faucet declined" for those runs. The faucet was only asked when `diagnosis.faucet.last_claim_signed_at` is recent. A session the account paid for since the refusal (`diagnosis.last_paid_session_at`, from any Shell or tool) clears it on the next check.
+- **Can it spend at all?** `diagnosis.can_open_session` compares what the balance can escrow (`spendable_flop`, after a fee reserve) with the cheapest miner's minimum. When it is false, no session can be paid: opening one only costs fees. Say so, and don't offer to retry or schedule anything.
+- **HTTP 403 when signing:** read the code the backend gave, not the status. `flop_limit_exceeded` means the account's daily signing limit is used up (`diagnosis.account_daily_limit`). Every session opening the backend signed counts, including refunded ones and ones that never reached the chain, and the limit resets at 00:00 UTC. It is not an expired wallet session; that one is `session_expires_at`.
+- Never set up jobs that retry FLOP spends or faucet claims. The hourly `flop-faucet` job already does both within the limits. If it can't make progress, tell the user what is blocking it and when that changes.
+
 ### wayfinder-sports
 
 The sports specialist handles provider-agnostic sports data, stats, injuries, odds context, futures, xG/form/H2H, Lab backtests, custom sports modelling, and sports PM/HL edge analysis. It returns compact findings plus pack/data-file refs.

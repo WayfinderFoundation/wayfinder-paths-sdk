@@ -48,6 +48,32 @@ SPEND_PROMPTS = (
     "Spell the word 'planet' backwards.",
 )
 # Not session failures: nothing on chain was tried, and trying again will not help.
+# The Wayfinder backend refused to sign: the account's own limits, not a passing fault,
+# so the run stops instead of trying again (each try would be refused the same way).
+BACKEND_SIGN_STOPS = {
+    "flop_limit_exceeded": "account_daily_limit_reached",
+    "flop_disabled": "flop_disabled",
+    "flop_not_connected": "flop_not_connected",
+    "flop_wallet_restricted": "wallet_restricted",
+}
+
+
+def backend_refusal(exc: httpx.HTTPStatusError) -> dict[str, Any]:
+    """The backend's refusal as {status, code, error}: its JSON body names why (for
+    example code "flop_limit_exceeded" on a 403), which the HTTP status alone does not."""
+    try:
+        body = exc.response.json()
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    return {
+        "status": exc.response.status_code,
+        "code": str(body.get("code") or f"http_{exc.response.status_code}"),
+        "error": str(body.get("error") or "")[:200],
+    }
+
+
 SPEND_STOPS = {
     "flop_daily_cap_reached": "daily_cap_reached",
     "flop_no_miner_endpoint": "no_miner",
@@ -168,6 +194,13 @@ async def spend_testnet_grant(
                 reason = SPEND_STOPS[exc.code]
                 break
             failure: dict[str, Any] = {"reason": exc.code, "error": str(exc)[:200]}
+        except httpx.HTTPStatusError as exc:
+            refusal = backend_refusal(exc)
+            if refusal["code"] in BACKEND_SIGN_STOPS:
+                reason = BACKEND_SIGN_STOPS[refusal["code"]]
+                failures.append({"reason": refusal["code"], **refusal})
+                break
+            failure = {"reason": refusal["code"], **refusal}
         except Exception as exc:  # noqa: BLE001 - reported, tried again next run
             failure = {"reason": type(exc).__name__, "error": str(exc)[:200]}
         else:
