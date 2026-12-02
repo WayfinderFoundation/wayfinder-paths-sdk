@@ -346,6 +346,12 @@ async def _infer(
             )
         except DirectSessionError as exc:
             health.record_failure(candidate.account, _failure_kind(exc))
+            if exc.recovery == "force_settled":
+                # The miner was paid for a turn it served before refusing: this call
+                # has spent (up to) its escrow, so it stops here rather than paying
+                # another miner, and the spend counts against the caps.
+                state.add_spend(escrow_raw)
+                raise
             if exc.refusal is None or not exc.refusal.price_refused:
                 raise
             minimum = _minimum_after_refusal(exc.refusal, escrow_raw)
@@ -384,6 +390,11 @@ async def _infer(
 
 
 def _failure_kind(exc: DirectSessionError) -> str:
+    # A miner that served a turn and then refused is paid for that turn (the session
+    # force-settles); treat it as a failed session so it cools down, not as a price
+    # it would accept on the next call.
+    if exc.recovery == "force_settled":
+        return health.SESSION_FAILED
     if exc.refusal is not None and exc.refusal.price_refused:
         return health.PRICE_REFUSED
     if exc.acknowledged is False:
@@ -450,9 +461,12 @@ async def _direct(
         else:
             recovery.remember_channel(
                 channel_hex,
-                "price_refused"
-                if exc.refusal is not None and exc.refusal.price_refused
-                else exc.recovery or "session_failed",
+                exc.recovery
+                or (
+                    "price_refused"
+                    if exc.refusal is not None and exc.refusal.price_refused
+                    else "session_failed"
+                ),
                 miner=miner,
                 escrow=str(escrow_raw),
             )
