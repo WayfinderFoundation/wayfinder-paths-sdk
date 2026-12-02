@@ -17,7 +17,7 @@ from typing import Any
 
 import httpx
 
-from wayfinder_paths.core.flop import state
+from wayfinder_paths.core.flop import spend, state
 from wayfinder_paths.core.flop.account import (
     account_id_from_public_key,
     recover_compressed_public_key,
@@ -31,6 +31,14 @@ UNKNOWN_HOLD_SECONDS = 3600
 # A transfer the faucet reports as included but not yet finalized is checked again (by
 # repeating the same claim) after this long.
 TRANSFER_PENDING_HOLD_SECONDS = 600
+# The faucet turned the claim away because its claim queue was full ("faucet_busy",
+# HTTP 503): the claim never reached it, so the same claim is sent again after this
+# long (or after the faucet's own Retry-After).
+BUSY_HOLD_SECONDS = 15 * 60
+BUSY_MESSAGE = (
+    "The faucet's claim queue is full, so this claim did not reach it; nothing was "
+    "refused for this account. The same claim is sent again later."
+)
 # A request the faucet called malformed is not sent again for this long.
 FIX_REQUEST_HOLD_SECONDS = 6 * 3600
 AGENT_CLAIM_PATH = "/v1/testnet/agent-claims"
@@ -43,7 +51,8 @@ SHARED_ADDRESS_HINT = (
 )
 SPEND_NEEDED_MESSAGE = (
     "The testnet faucet gives the next grant only after the last one has been spent "
-    "on inference. The job asks again after this account's next FLOP spend."
+    "on inference. The job asks again once the account has paid for a session, "
+    "from this box or anywhere else."
 )
 TRANSFER_PENDING_MESSAGE = (
     "The faucet sent the grant, but its transfer is not final yet. The same claim is "
@@ -215,6 +224,19 @@ async def claim(
             ),
             pending,
         )
+    if result.reason == "faucet_busy":
+        # The faucet says the claim never reached it, so nothing is unclear: keep the
+        # claim and send it again once the queue has had time to drain.
+        return (
+            FaucetResult(
+                granted=False,
+                reason="faucet_busy",
+                message=BUSY_MESSAGE,
+                action="retry_later",
+                retry_at=result.retry_at or current + BUSY_HOLD_SECONDS,
+            ),
+            pending,
+        )
     if response.status_code >= 500 and result.action != "retry_later":
         return _unknown(current), pending
     if result.action == "retry_later":
@@ -269,6 +291,24 @@ def waiting_for_spend(address: str) -> bool:
     return bool(since) and state.last_spend_at() <= int(since)
 
 
+async def still_waiting_for_spend(address: str) -> bool:
+    """`waiting_for_spend`, but a session the account paid for since the faucet asked
+    also counts, wherever it was opened: this box's ledger only knows its own spends.
+    When the account's channels can't be read, this box's ledger decides."""
+    if not waiting_for_spend(address):
+        return False
+    since = int(_record(address).get("spend_required_since") or 0)
+    paid_at = await spend.last_paid_at_on_chain()
+    if paid_at is None or paid_at <= since:
+        return True
+    record = _record(address)
+    record.update(spend_required_since=None, last_refusal=None, last_paid_at=paid_at)
+    faucet_state = state.read_state().get("faucet", {})
+    faucet_state[address] = record
+    state.update_state(faucet=faucet_state)
+    return False
+
+
 async def collect_if_due(
     signer: FlopSigner, network: FlopNetwork, *, now: float | None = None
 ) -> FaucetResult:
@@ -285,7 +325,7 @@ async def collect_if_due(
             message="the last grant or refusal is too recent",
             retry_at=eligible_at,
         )
-    if not pending and waiting_for_spend(address):
+    if not pending and await still_waiting_for_spend(address):
         return FaucetResult(
             granted=False,
             reason="agent_spend_missing",

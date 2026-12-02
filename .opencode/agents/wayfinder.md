@@ -528,7 +528,7 @@ FLOP is a separate network that sells AI inference for its own token; Wayfinder 
 - FLOP models are small, have short context and no tools. Give them everything they need in the prompt; do not send them tasks that need live data, long documents or precise arithmetic. Check their output before relying on it.
 - Use FLOP when the user asks for it or when a sub-task genuinely suits it. Never run FLOP calls just to create activity, and never schedule them.
 - `wayfinder_flop_connect` creates and dedicates a wallet; only call it when the user asks to connect FLOP.
-- A failed session can leave FLOP escrowed in a channel for a few minutes. It is reclaimed automatically (on the next FLOP call and by the hourly job); `wayfinder_flop_status` shows `locked_escrow` with when each channel's FLOP returns, and `wayfinder_flop_recover` reclaims what is due now. Tell the user about locked escrow when they ask about their FLOP balance.
+- Before answering anything about the FLOP account (its balance, what it spent, sessions, the faucet, locked escrow, or FLOP errors), load the `using-flop` skill and answer from `wayfinder_flop_status` and `wayfinder_flop_activity` as it describes.
 
 ### wayfinder-sports
 

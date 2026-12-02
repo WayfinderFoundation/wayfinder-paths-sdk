@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from wayfinder_paths.core.flop import account, faucet, networks, state
+from wayfinder_paths.core.flop import account, faucet, networks, spend, state
 from wayfinder_paths.core.flop.networks import TESTNET
 from wayfinder_paths.core.flop.signer import LocalFlopSigner
 
@@ -23,6 +23,19 @@ ADDRESS = "5CY2922WBXSso1pELFnqQWZy7DeKvLS63P6Cz488X2h1NFzq"
 def flop_state_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("WAYFINDER_FLOP_STATE_DIR", str(tmp_path / "flop"))
     return tmp_path / "flop"
+
+
+@pytest.fixture(autouse=True)
+def paid_on_chain(monkeypatch):
+    """When the account last paid for a session on chain; None (unknown) by default,
+    so only this box's ledger counts unless a test says otherwise."""
+    paid = {"at": None}
+
+    async def last_paid_at_on_chain():
+        return paid["at"]
+
+    monkeypatch.setattr(spend, "last_paid_at_on_chain", last_paid_at_on_chain)
+    return paid
 
 
 def _fake_http(monkeypatch, module, handler):
@@ -407,6 +420,159 @@ def test_the_next_claim_waits_for_a_spend_when_the_faucet_asks_for_one(monkeypat
     assert not faucet.waiting_for_spend(signer.address)
     assert asyncio.run(faucet.collect_if_due(signer, TESTNET, now=31_000)).granted
     assert len(posts) == 2 and posts[0]["nonce"] != posts[1]["nonce"]
+
+
+def test_a_session_paid_elsewhere_ends_the_wait_for_a_spend(monkeypatch, paid_on_chain):
+    signer = _CountingSigner(bytes([11]) * 32)
+    answers = iter(["spend", "grant"])
+
+    def answer(body, request):
+        if next(answers) == "spend":
+            return httpx.Response(
+                403,
+                json={
+                    "success": False,
+                    "error": "Spend the last grant first",
+                    "reason": "agent_spend_missing",
+                    "action": "fix_request",
+                },
+            )
+        return _granted(body, request)
+
+    posts = _testnet_faucet(monkeypatch, answer)
+    asyncio.run(faucet.collect_if_due(signer, TESTNET, now=30_000))
+    assert faucet.waiting_for_spend(signer.address)
+    # A session paid before the faucet asked doesn't count.
+    paid_on_chain["at"] = 29_000
+    held = asyncio.run(faucet.collect_if_due(signer, TESTNET, now=31_000))
+    assert held.reason == "agent_spend_missing" and len(posts) == 1
+    # One paid since, opened by another box or tool: this box's ledger has no spend,
+    # but the account does, so the faucet is asked again.
+    paid_on_chain["at"] = 30_500
+    assert state.last_spend_at() == 0
+    assert asyncio.run(faucet.collect_if_due(signer, TESTNET, now=31_000)).granted
+    assert len(posts) == 2
+    assert not faucet.waiting_for_spend(signer.address)
+
+
+def test_an_unreadable_account_history_keeps_the_wait(monkeypatch, paid_on_chain):
+    signer = _CountingSigner(bytes([12]) * 32)
+    posts = _testnet_faucet(
+        monkeypatch,
+        lambda body, request: httpx.Response(
+            403, json={"success": False, "reason": "agent_spend_missing"}
+        ),
+    )
+    asyncio.run(faucet.collect_if_due(signer, TESTNET, now=30_000))
+    paid_on_chain["at"] = None
+    assert asyncio.run(faucet.still_waiting_for_spend(signer.address))
+    assert len(posts) == 1
+
+
+# ---- spend ----------------------------------------------------------------------------
+
+
+def _channel(**fields):
+    return {
+        "channel_id": "0x01",
+        "miner": "5Miner",
+        "escrow": str(5 * 10**18),
+        "status": "settled",
+        "payment_status": "PAID",
+        "opened_at": 1_796_159_000_000,
+        "updated_at": 1_796_159_100_000,
+        "model_name": "Qwen/Qwen3-8B",
+        "miner_paid": str(425 * 10**16),
+        **fields,
+    }
+
+
+def test_spend_summarizes_paid_and_refunded_sessions():
+    channels = [
+        _channel(),
+        _channel(
+            channel_id="0x02", escrow=str(35 * 10**17), updated_at=1_796_160_000_000
+        ),
+        _channel(
+            channel_id="0x03",
+            status="timedout",
+            payment_status="REFUNDED",
+            miner_paid="0",
+            updated_at=1_796_170_000_000,
+        ),
+        _channel(
+            channel_id="0x04", status="open", payment_status=None, miner_paid=None
+        ),
+    ]
+    summary = spend.summarize(channels)
+    assert summary["paid_sessions"] == 2 and summary["refunded_sessions"] == 1
+    assert summary["paid_flop"] == "8.5"
+    # A refund settling later is not a payment.
+    assert summary["last_paid_at"] == 1_796_160_000
+    first, _, refunded, still_open = summary["sessions"]
+    assert first == {
+        "channel_id": "0x01",
+        "model": "Qwen/Qwen3-8B",
+        "miner": "5Miner",
+        "outcome": "paid",
+        "escrow_flop": "5",
+        "cost_flop": "5",
+        "miner_paid_flop": "4.25",
+        "opened_at": 1_796_159_000,
+        "ended_at": 1_796_159_100,
+    }
+    assert (refunded["outcome"], refunded["cost_flop"]) == ("refunded", "0")
+    assert (still_open["outcome"], still_open["ended_at"]) == ("open", None)
+
+
+def test_spend_tolerates_missing_fields():
+    assert spend.summarize([{"channel_id": "0x9"}, "garbage"])["paid_flop"] == "0"
+    assert spend.last_paid_at([]) is None
+
+
+def _busy(body, request):
+    return httpx.Response(
+        503,
+        json={
+            "success": False,
+            "reason": "faucet_busy",
+            "error": "The claim queue is full. This attempt did not reach the faucet.",
+        },
+    )
+
+
+def test_a_full_claim_queue_keeps_the_claim_and_sends_it_again_later(monkeypatch):
+    signer = _CountingSigner(bytes([13]) * 32)
+    answers = iter([_busy, _granted])
+    posts = _testnet_faucet(monkeypatch, lambda b, r: next(answers)(b, r))
+    busy = asyncio.run(faucet.collect_if_due(signer, TESTNET, now=50_000))
+    assert (busy.granted, busy.reason, busy.action) == (
+        False,
+        "faucet_busy",
+        "retry_later",
+    )
+    assert "did not reach" in busy.message and busy.retry_at == 50_000 + 15 * 60
+    # Not a refusal of the account: no wait for a spend is recorded.
+    assert not faucet.waiting_for_spend(signer.address)
+    # Held off until the retry time, then the same claim goes again and is paid.
+    held = asyncio.run(faucet.collect_if_due(signer, TESTNET, now=50_100))
+    assert held.reason == "not_due" and len(posts) == 1
+    paid = asyncio.run(faucet.collect_if_due(signer, TESTNET, now=50_000 + 15 * 60))
+    assert paid.granted
+    assert posts[0] == posts[1] and len(signer.claims) == 1
+
+
+def test_a_full_claim_queue_honours_the_faucets_retry_after(monkeypatch):
+    signer = _CountingSigner(bytes([14]) * 32)
+
+    def busy(body, request):
+        response = _busy(body, request)
+        response.headers["Retry-After"] = "120"
+        return response
+
+    _testnet_faucet(monkeypatch, busy)
+    result = asyncio.run(faucet.collect_if_due(signer, TESTNET, now=60_000))
+    assert result.reason == "faucet_busy" and result.retry_at == 60_120
 
 
 def test_a_faucet_serving_another_genesis_is_not_signed_for(monkeypatch):

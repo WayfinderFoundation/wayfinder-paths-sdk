@@ -7,7 +7,16 @@ import httpx
 
 from wayfinder_paths.core.clients.FlopClient import FLOP_CLIENT
 from wayfinder_paths.core.config import get_flop_config
-from wayfinder_paths.core.flop import faucet, health, jobs, recovery, service, state
+from wayfinder_paths.core.flop import (
+    diagnosis,
+    faucet,
+    health,
+    jobs,
+    recovery,
+    service,
+    spend,
+    state,
+)
 from wayfinder_paths.core.flop.account import raw_to_flop
 from wayfinder_paths.core.flop.chain import FlopChainError
 from wayfinder_paths.core.flop.session import DirectSessionError
@@ -89,6 +98,12 @@ async def flop_status() -> dict:
     each comes back (it is reclaimed automatically; flop_recover does it now).
     `miner_health` counts how miners have served this box and lists the ones passed
     over while cooling down after a failed session.
+
+    `diagnosis` is what to explain problems from: whether the balance can fund a
+    session at the cheapest miner's minimum, how much of the account's daily signing
+    limit is left (failed attempts count), and whether "waiting for spend" is this
+    box's own record or a faucet answer (`last_claim_signed_at` is when a claim was
+    last actually sent to be signed, from anywhere). Times are epoch seconds.
     """
     try:
         account = await FLOP_CLIENT.get_account()
@@ -127,13 +142,16 @@ async def flop_status() -> dict:
             # Configured miners override the list Wayfinder serves.
             "miner_source": "config" if config["miners"] else "wayfinder",
             "faucet_next_eligible_at": faucet.next_eligible_at(address) or None,
-            "faucet_waiting_for_spend": faucet.waiting_for_spend(address),
+            "faucet_waiting_for_spend": await faucet.still_waiting_for_spend(address),
             # Scheduling is repeated here so a box whose runner was down when the
             # account was connected still gets its faucet job.
             "faucet_job": jobs.ensure_faucet_job(),
             "pending_channels": len(recovery.pending_channels()),
             "locked_escrow": locked,
             "miner_health": health.summary(),
+            "diagnosis": await diagnosis.diagnose(
+                account, balance.free if balance else None
+            ),
         }
     )
 
@@ -319,16 +337,41 @@ async def flop_faucet() -> dict:
 
 @catch_errors
 async def flop_activity(limit: int = 20) -> dict:
-    """Recent FLOP activity: the account's compute channels and this box's inference log."""
+    """What the FLOP account has spent: its recent inference sessions on chain, totals,
+    faucet claims and balance, plus this box's own inference log.
+
+    `sessions` covers every session the account opened, from any box or tool, newest
+    first: `outcome` is "paid" (the account paid `cost_flop`, its whole escrow; the
+    miner received `miner_paid_flop`), "refunded" (cost nothing but fees) or the
+    channel's state while it is still open. `spend` totals the sessions listed
+    (`paid_flop`, `paid_sessions`, `refunded_sessions`, `last_paid_at`). `faucet`
+    is when the backend last signed a faucet claim for the account. Times are epoch
+    seconds. `degraded: true` means part of it could not be read just now.
+    """
     try:
         remote = await FLOP_CLIENT.get_activity(limit=int(limit))
     except httpx.HTTPStatusError as exc:
         return _backend_error(exc)
     local = state.read_state().get("activity", [])[-int(limit) :]
+    channels = [c for c in remote.get("channels") or [] if isinstance(c, dict)]
+    summary = spend.summarize(channels)
+    balance = remote.get("balance") or {}
+    claims = remote.get("faucet") or {}
+    last_claim_ms = claims.get("last_claim_at")
     return ok(
         {
-            "balance": remote.get("balance"),
-            "channels": remote.get("channels", []),
+            "balance_flop": raw_to_flop(int(balance["free"]))
+            if str(balance.get("free", "")).isdigit()
+            else None,
+            "spend": {k: v for k, v in summary.items() if k != "sessions"},
+            "sessions": summary["sessions"],
+            "faucet": {
+                "last_claim_at": int(last_claim_ms) // 1000 if last_claim_ms else None,
+                "claims_24h": claims.get("claims_24h"),
+            }
+            if claims
+            else None,
+            "explorer_url": remote.get("explorer_url"),
             "degraded": bool(remote.get("degraded")),
             "inferences": list(reversed(local)),
             "as_of": int(time.time()),

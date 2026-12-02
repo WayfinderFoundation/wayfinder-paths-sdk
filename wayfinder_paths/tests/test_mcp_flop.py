@@ -11,12 +11,14 @@ import pytest
 
 from wayfinder_paths.core import config
 from wayfinder_paths.core.flop import (
+    diagnosis,
     faucet,
     health,
     jobs,
     miner_list,
     recovery,
     service,
+    spend,
     state,
 )
 from wayfinder_paths.core.flop.chain import Channel, ChannelView, FlopChainError
@@ -57,6 +59,9 @@ def isolated(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         service.FLOP_CLIENT, "get_miners", AsyncMock(return_value={"miners": []})
+    )
+    monkeypatch.setattr(
+        service.FLOP_CLIENT, "get_activity", AsyncMock(return_value={"channels": []})
     )
 
 
@@ -1064,6 +1069,13 @@ def test_status_reports_balance_caps_and_the_faucet_job(monkeypatch):
     assert result["result"]["faucet_job"]["scheduled"]
     assert result["result"]["direct_miners_configured"] == 0
     assert "gateway_key" not in result["result"]
+    diagnosis = result["result"]["diagnosis"]
+    # The fixture's per-call cap is 5 raw units, below the balance after the reserve.
+    assert diagnosis["spendable_limited_by"] == "per_call_cap"
+    # No listed miner states a minimum, so whether a session can open is unknown.
+    assert diagnosis["can_open_session"] is None
+    assert diagnosis["faucet"]["waiting_for_spend"] is False
+    assert diagnosis["faucet"]["last_claim_signed_at"] is None
 
 
 def test_models_lists_the_verified_registry_and_marks_the_default(monkeypatch):
@@ -1714,3 +1726,181 @@ def test_the_subagent_reviews_on_the_model_its_draft_ran_on(monkeypatch):
     assert infer.await_args_list[0].kwargs["model"] is None
     assert infer.await_args_list[1].kwargs["model"] == "m"
     assert result["result"]["model"] == "m"
+
+
+def test_activity_reports_what_the_account_spent(monkeypatch):
+    body = {
+        "balance": {"free": str(159 * 10**15), "reserved": "0"},
+        "channels": [
+            {
+                "channel_id": PAID_CHANNEL,
+                "miner": MINER,
+                "escrow": str(5 * FLOP),
+                "status": "settled",
+                "payment_status": "PAID",
+                "opened_at": 1_796_159_000_000,
+                "updated_at": 1_796_159_100_000,
+                "model_name": "Qwen/Qwen3-8B",
+                "miner_paid": str(425 * 10**16),
+            },
+            {
+                "channel_id": CHANNEL,
+                "miner": OTHER_MINER,
+                "escrow": str(FLOP),
+                "status": "timedout",
+                "payment_status": "REFUNDED",
+                "opened_at": 1_796_150_000_000,
+                "updated_at": 1_796_150_300_000,
+            },
+        ],
+        "faucet": {"last_claim_at": 1_796_200_000_000, "claims_24h": 1},
+        "explorer_url": "https://explorer.example",
+    }
+    monkeypatch.setattr(tools.FLOP_CLIENT, "get_activity", AsyncMock(return_value=body))
+    result = asyncio.run(tools.flop_activity(limit=5))
+    assert result["ok"]
+    out = result["result"]
+    assert out["balance_flop"] == "0.159"
+    assert out["spend"] == {
+        "paid_sessions": 1,
+        "refunded_sessions": 1,
+        "paid_flop": "5",
+        "last_paid_at": 1_796_159_100,
+    }
+    assert [s["outcome"] for s in out["sessions"]] == ["paid", "refunded"]
+    assert out["sessions"][0]["cost_flop"] == "5"
+    assert out["faucet"] == {"last_claim_at": 1_796_200_000, "claims_24h": 1}
+    assert out["degraded"] is False
+
+
+def test_status_counts_a_spend_made_elsewhere(monkeypatch):
+    # The faucet asked for a spend; this box made none, but the account paid for a
+    # session since (another box or tool), so the status no longer says waiting.
+    faucet_state = {
+        ADDRESS: {"spend_required_since": 1_000, "last_refusal": "agent_spend_missing"}
+    }
+    state.update_state(faucet=faucet_state)
+    assert faucet.waiting_for_spend(ADDRESS)
+    monkeypatch.setattr(spend, "last_paid_at_on_chain", AsyncMock(return_value=2_000))
+    assert not asyncio.run(faucet.still_waiting_for_spend(ADDRESS))
+    assert not faucet.waiting_for_spend(ADDRESS)
+
+
+def _listed_miner(minimum_flop):
+    return {
+        "account": MINER,
+        "endpoint": "https://miner.example",
+        "model": DEFAULT_MODEL,
+        "min_escrow_flop": minimum_flop,
+    }
+
+
+def test_diagnosis_says_a_balance_below_every_miner_minimum_cannot_open_a_session(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        service.FLOP_CLIENT,
+        "get_miners",
+        AsyncMock(return_value={"miners": [_listed_miner("0.75")]}),
+    )
+    account = {**ACCOUNT, "limits": {"per_call": str(5 * FLOP), "daily": str(50 * FLOP)},
+               "spent_today": str(49 * FLOP + 4 * FLOP // 10)}  # fmt: skip
+    monkeypatch.setattr(
+        service.FLOP_CLIENT,
+        "get_activity",
+        AsyncMock(
+            return_value={
+                "channels": [],
+                "faucet": {"last_claim_at": None, "claims_24h": 0},
+            }
+        ),
+    )
+    state.update_state(
+        faucet={
+            ADDRESS: {
+                "spend_required_since": 1_000,
+                "last_refusal": "agent_spend_missing",
+            }
+        }
+    )
+    out = asyncio.run(diagnosis.diagnose(account, 159 * FLOP // 1000))
+    assert out["spendable_flop"] == "0"
+    assert out["spendable_limited_by"] == "balance"
+    assert out["cheapest_miner_minimum_flop"] == "0.75"
+    assert out["can_open_session"] is False
+    assert out["account_daily_limit"]["used_today_flop"] == "49.4"
+    assert out["account_daily_limit"]["left_flop"] == "0.6"
+    assert out["faucet"]["waiting_for_spend"] is True
+    assert "this box's record" in out["faucet"]["waiting_source"]
+    assert out["faucet"]["last_claim_signed_at"] is None
+
+
+def test_a_signing_limit_refusal_stops_the_spend_and_names_the_code(monkeypatch):
+    refused = _http_error(
+        403, {"error": "Daily FLOP spend limit reached", "code": "flop_limit_exceeded"}
+    )
+    infer = AsyncMock(side_effect=refused)
+    monkeypatch.setattr(jobs.service, "infer", infer)
+    chain = SimpleNamespace(
+        balance=AsyncMock(return_value=SimpleNamespace(free=2 * FLOP)), close=Mock()
+    )
+    spend = asyncio.run(
+        jobs.spend_testnet_grant(2 * FLOP, (1, 1), chain=chain, address=ADDRESS)
+    )
+    assert spend["reason"] == "account_daily_limit_reached"
+    assert spend["failures"] == [
+        {
+            "reason": "flop_limit_exceeded",
+            "status": 403,
+            "code": "flop_limit_exceeded",
+            "error": "Daily FLOP spend limit reached",
+        }
+    ]
+    # Refused once: trying again in the same run would be refused the same way.
+    assert infer.await_count == 1
+
+
+def test_another_backend_refusal_is_reported_with_its_code(monkeypatch):
+    infer = AsyncMock(side_effect=_http_error(500, {"error": "Failed to sign"}))
+    monkeypatch.setattr(jobs.service, "infer", infer)
+    chain = SimpleNamespace(
+        balance=AsyncMock(return_value=SimpleNamespace(free=2 * FLOP)), close=Mock()
+    )
+    spend = asyncio.run(
+        jobs.spend_testnet_grant(2 * FLOP, (1, 1), chain=chain, address=ADDRESS)
+    )
+    assert spend["reason"] == "repeated_failures"
+    assert spend["failures"][0]["code"] == "http_500"
+    assert infer.await_count == jobs.MAX_SPEND_FAILURES_IN_A_ROW
+
+
+def test_the_daily_limit_left_can_be_what_stops_a_session(monkeypatch):
+    monkeypatch.setattr(
+        service.FLOP_CLIENT,
+        "get_miners",
+        AsyncMock(return_value={"miners": [_listed_miner("0.75")]}),
+    )
+    account = {
+        **ACCOUNT,
+        "limits": {"per_call": str(5 * FLOP), "daily": str(50 * FLOP)},
+        "spent_today": str(494466 * FLOP // 10**4),
+    }
+    out = asyncio.run(diagnosis.diagnose(account, 12928 * FLOP // 10**4))
+    # The balance could pay 0.9928, but only 0.5534 of today's limit is left.
+    assert out["spendable_flop"] == "0.5534"
+    assert out["spendable_limited_by"] == "daily_limit_left"
+    assert out["can_open_session"] is False
+
+
+def test_diagnosis_without_a_daily_limit(monkeypatch):
+    account = {
+        **ACCOUNT,
+        "limits": {"per_call": str(5 * FLOP), "daily": None},
+        "spent_today": str(63 * FLOP),
+    }
+    out = asyncio.run(diagnosis.diagnose(account, 20 * FLOP))
+    assert out["account_daily_limit"]["limit_flop"] is None
+    assert out["account_daily_limit"]["left_flop"] is None
+    assert out["account_daily_limit"]["used_today_flop"] == "63"
+    # Only the per-call cap limits a session now.
+    assert (out["spendable_flop"], out["spendable_limited_by"]) == ("5", "per_call_cap")
