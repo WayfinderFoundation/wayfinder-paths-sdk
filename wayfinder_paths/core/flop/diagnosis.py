@@ -49,18 +49,38 @@ async def diagnose(account: dict[str, Any], balance_raw: int | None) -> dict[str
     claims = activity.get("faucet") or {}
     last_claim_ms = claims.get("last_claim_at")
 
-    spendable = (
-        max(0, balance_raw - FEE_RESERVE_RAW) if balance_raw is not None else None
-    )
     minimum = await cheapest_miner_minimum_raw()
     limits = account.get("limits") or {}
     daily = _raw(limits.get("daily"))
+    per_call = _raw(limits.get("per_call"))
     held = _raw(account.get("spent_today"))
+    daily_left = (
+        max(0, daily - held) if daily is not None and held is not None else None
+    )
+
+    # What one session could escrow now: the balance after the fee reserve, within
+    # what the daily limit has left and the per-call cap.
+    caps = {
+        "balance": max(0, balance_raw - FEE_RESERVE_RAW)
+        if balance_raw is not None
+        else None,
+        "daily_limit_left": daily_left,
+        "per_call_cap": per_call,
+    }
+    known = {k: v for k, v in caps.items() if v is not None}
+    spendable = min(known.values()) if "balance" in known else None
+    limited_by = (
+        min(known, key=lambda k: (known[k], k != "balance"))
+        if spendable is not None
+        else None
+    )
 
     record = state.read_state().get("faucet", {}).get(address, {})
     waiting_since = record.get("spend_required_since")
     return {
         "spendable_flop": raw_to_flop(spendable) if spendable is not None else None,
+        # Which of the balance, the daily limit left or the per-call cap sets it.
+        "spendable_limited_by": limited_by,
         "cheapest_miner_minimum_flop": raw_to_flop(minimum) if minimum else None,
         # A session escrowing less than the miner's minimum is never acknowledged: it
         # only costs fees and waits out its deadline.
@@ -70,9 +90,7 @@ async def diagnose(account: dict[str, Any], balance_raw: int | None) -> dict[str
         "account_daily_limit": {
             "limit_flop": raw_to_flop(daily) if daily is not None else None,
             "used_today_flop": raw_to_flop(held) if held is not None else None,
-            "left_flop": raw_to_flop(max(0, daily - held))
-            if daily is not None and held is not None
-            else None,
+            "left_flop": raw_to_flop(daily_left) if daily_left is not None else None,
             "counts": "every session opening the backend signed today (UTC), "
             "including refunded ones and ones that never reached the chain; "
             "a signature refused with flop_limit_exceeded (HTTP 403) means this is "

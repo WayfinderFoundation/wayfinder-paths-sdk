@@ -1070,7 +1070,8 @@ def test_status_reports_balance_caps_and_the_faucet_job(monkeypatch):
     assert result["result"]["direct_miners_configured"] == 0
     assert "gateway_key" not in result["result"]
     diagnosis = result["result"]["diagnosis"]
-    assert diagnosis["spendable_flop"] == "24.7"
+    # The fixture's per-call cap is 5 raw units, below the balance after the reserve.
+    assert diagnosis["spendable_limited_by"] == "per_call_cap"
     # No listed miner states a minimum, so whether a session can open is unknown.
     assert diagnosis["can_open_session"] is None
     assert diagnosis["faucet"]["waiting_for_spend"] is False
@@ -1824,6 +1825,7 @@ def test_diagnosis_says_a_balance_below_every_miner_minimum_cannot_open_a_sessio
     )
     out = asyncio.run(diagnosis.diagnose(account, 159 * FLOP // 1000))
     assert out["spendable_flop"] == "0"
+    assert out["spendable_limited_by"] == "balance"
     assert out["cheapest_miner_minimum_flop"] == "0.75"
     assert out["can_open_session"] is False
     assert out["account_daily_limit"]["used_today_flop"] == "49.4"
@@ -1870,3 +1872,21 @@ def test_another_backend_refusal_is_reported_with_its_code(monkeypatch):
     assert spend["reason"] == "repeated_failures"
     assert spend["failures"][0]["code"] == "http_500"
     assert infer.await_count == jobs.MAX_SPEND_FAILURES_IN_A_ROW
+
+
+def test_the_daily_limit_left_can_be_what_stops_a_session(monkeypatch):
+    monkeypatch.setattr(
+        service.FLOP_CLIENT,
+        "get_miners",
+        AsyncMock(return_value={"miners": [_listed_miner("0.75")]}),
+    )
+    account = {
+        **ACCOUNT,
+        "limits": {"per_call": str(5 * FLOP), "daily": str(50 * FLOP)},
+        "spent_today": str(494466 * FLOP // 10**4),
+    }
+    out = asyncio.run(diagnosis.diagnose(account, 12928 * FLOP // 10**4))
+    # The balance could pay 0.9928, but only 0.5534 of today's limit is left.
+    assert out["spendable_flop"] == "0.5534"
+    assert out["spendable_limited_by"] == "daily_limit_left"
+    assert out["can_open_session"] is False
