@@ -88,7 +88,7 @@ Give each configured miner the model it serves:
 }
 ```
 
-A miner does not acknowledge a session for a model it does not serve, and the escrow then stays locked until the channel expires (about two minutes, after which it is reclaimed automatically). So a session is only opened with the model a miner says it serves. The older form, an endpoint string with no model (`{"<address>": "https://..."}`), is still accepted, but such a miner is used only by calls that name a model (`flop_infer(model=...)`), at the caller's risk that the miner serves it; the recurring spend job never uses it.
+A miner does not acknowledge a session for a model it does not serve, and the escrow then stays locked until the channel expires (about two minutes, after which it is reclaimed automatically). So a session is only opened with the model a miner says it serves. An endpoint string with no model (`{"<address>": "https://..."}`) is also accepted; such a miner is used only by calls that name the model (`flop_infer(model=...)`), never by the recurring spend job.
 
 Channels a session could not close (the miner never acknowledged, the process stopped mid-session) are recorded under `.wayfinder/flop/` before each channel is opened and reclaimed once the chain allows: at the start of the next `flop_infer`, in the hourly `flop-faucet` job, or with `flop_recover`. `flop_status` shows the locked escrow and when it returns. A miner that fails a session is skipped for 6 hours (12, then at most 24, if it keeps failing); miners that recently served this box are tried first.
 
