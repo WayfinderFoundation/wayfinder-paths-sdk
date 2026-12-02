@@ -1890,3 +1890,17 @@ def test_the_daily_limit_left_can_be_what_stops_a_session(monkeypatch):
     assert out["spendable_flop"] == "0.5534"
     assert out["spendable_limited_by"] == "daily_limit_left"
     assert out["can_open_session"] is False
+
+
+def test_diagnosis_without_a_daily_limit(monkeypatch):
+    account = {
+        **ACCOUNT,
+        "limits": {"per_call": str(5 * FLOP), "daily": None},
+        "spent_today": str(63 * FLOP),
+    }
+    out = asyncio.run(diagnosis.diagnose(account, 20 * FLOP))
+    assert out["account_daily_limit"]["limit_flop"] is None
+    assert out["account_daily_limit"]["left_flop"] is None
+    assert out["account_daily_limit"]["used_today_flop"] == "63"
+    # Only the per-call cap limits a session now.
+    assert (out["spendable_flop"], out["spendable_limited_by"]) == ("5", "per_call_cap")
