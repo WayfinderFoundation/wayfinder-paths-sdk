@@ -26,6 +26,7 @@ Call both before explaining a problem, and say where each fact comes from: the c
 
 - **Balance went down:** every session costs chain fees, including ones that end refunded (a miner that never answers, or answers 503). The `flop-faucet` job's spend-down opens sessions on its own each hour, so name it when its sessions explain the drop.
 - **No faucet grant:** the faucet sends the next grant only after the last one has been spent on inference, at most one grant a day per account, and it may have a queue. Check `last_claim_signed_at` (was it asked?), `last_paid_session_at` (was there a spend since the last grant?) and the balance before saying why.
+- **`faucet_busy`** (the faucet answered 503, "the claim queue is full"): the claim never reached the faucet, so it is not a refusal of this account and says nothing about spend. The same claim is kept and sent again after about 15 minutes; tell the user it will go through once the faucet's queue drains, and don't call it declined.
 - **HTTP 403 when signing:** read the backend's code, not the status. `flop_limit_exceeded` is the per-session cap or, when one is set, the daily limit above. It is not an expired wallet session; that one shows as `session_expires_at`.
 - **Locked escrow:** a failed session can leave FLOP in its channel for a few minutes. It comes back on its own (the next FLOP call and the hourly job reclaim it); `wayfinder_flop_recover` reclaims what is due now.
 

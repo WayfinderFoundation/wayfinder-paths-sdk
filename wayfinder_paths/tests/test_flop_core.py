@@ -530,6 +530,51 @@ def test_spend_tolerates_missing_fields():
     assert spend.last_paid_at([]) is None
 
 
+def _busy(body, request):
+    return httpx.Response(
+        503,
+        json={
+            "success": False,
+            "reason": "faucet_busy",
+            "error": "The claim queue is full. This attempt did not reach the faucet.",
+        },
+    )
+
+
+def test_a_full_claim_queue_keeps_the_claim_and_sends_it_again_later(monkeypatch):
+    signer = _CountingSigner(bytes([13]) * 32)
+    answers = iter([_busy, _granted])
+    posts = _testnet_faucet(monkeypatch, lambda b, r: next(answers)(b, r))
+    busy = asyncio.run(faucet.collect_if_due(signer, TESTNET, now=50_000))
+    assert (busy.granted, busy.reason, busy.action) == (
+        False,
+        "faucet_busy",
+        "retry_later",
+    )
+    assert "did not reach" in busy.message and busy.retry_at == 50_000 + 15 * 60
+    # Not a refusal of the account: no wait for a spend is recorded.
+    assert not faucet.waiting_for_spend(signer.address)
+    # Held off until the retry time, then the same claim goes again and is paid.
+    held = asyncio.run(faucet.collect_if_due(signer, TESTNET, now=50_100))
+    assert held.reason == "not_due" and len(posts) == 1
+    paid = asyncio.run(faucet.collect_if_due(signer, TESTNET, now=50_000 + 15 * 60))
+    assert paid.granted
+    assert posts[0] == posts[1] and len(signer.claims) == 1
+
+
+def test_a_full_claim_queue_honours_the_faucets_retry_after(monkeypatch):
+    signer = _CountingSigner(bytes([14]) * 32)
+
+    def busy(body, request):
+        response = _busy(body, request)
+        response.headers["Retry-After"] = "120"
+        return response
+
+    _testnet_faucet(monkeypatch, busy)
+    result = asyncio.run(faucet.collect_if_due(signer, TESTNET, now=60_000))
+    assert result.reason == "faucet_busy" and result.retry_at == 60_120
+
+
 def test_a_faucet_serving_another_genesis_is_not_signed_for(monkeypatch):
     signer = _CountingSigner(bytes([11]) * 32)
     posts = _testnet_faucet(monkeypatch, _granted, genesis="0x" + "11" * 32)

@@ -31,6 +31,14 @@ UNKNOWN_HOLD_SECONDS = 3600
 # A transfer the faucet reports as included but not yet finalized is checked again (by
 # repeating the same claim) after this long.
 TRANSFER_PENDING_HOLD_SECONDS = 600
+# The faucet turned the claim away because its claim queue was full ("faucet_busy",
+# HTTP 503): the claim never reached it, so the same claim is sent again after this
+# long (or after the faucet's own Retry-After).
+BUSY_HOLD_SECONDS = 15 * 60
+BUSY_MESSAGE = (
+    "The faucet's claim queue is full, so this claim did not reach it; nothing was "
+    "refused for this account. The same claim is sent again later."
+)
 # A request the faucet called malformed is not sent again for this long.
 FIX_REQUEST_HOLD_SECONDS = 6 * 3600
 AGENT_CLAIM_PATH = "/v1/testnet/agent-claims"
@@ -213,6 +221,19 @@ async def claim(
                 message=TRANSFER_PENDING_MESSAGE,
                 action="retry_later",
                 retry_at=current + TRANSFER_PENDING_HOLD_SECONDS,
+            ),
+            pending,
+        )
+    if result.reason == "faucet_busy":
+        # The faucet says the claim never reached it, so nothing is unclear: keep the
+        # claim and send it again once the queue has had time to drain.
+        return (
+            FaucetResult(
+                granted=False,
+                reason="faucet_busy",
+                message=BUSY_MESSAGE,
+                action="retry_later",
+                retry_at=result.retry_at or current + BUSY_HOLD_SECONDS,
             ),
             pending,
         )
