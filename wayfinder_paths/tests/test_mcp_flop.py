@@ -17,6 +17,7 @@ from wayfinder_paths.core.flop import (
     miner_list,
     recovery,
     service,
+    spend,
     state,
 )
 from wayfinder_paths.core.flop.chain import Channel, ChannelView, FlopChainError
@@ -1714,3 +1715,61 @@ def test_the_subagent_reviews_on_the_model_its_draft_ran_on(monkeypatch):
     assert infer.await_args_list[0].kwargs["model"] is None
     assert infer.await_args_list[1].kwargs["model"] == "m"
     assert result["result"]["model"] == "m"
+
+
+def test_activity_reports_what_the_account_spent(monkeypatch):
+    body = {
+        "balance": {"free": str(159 * 10**15), "reserved": "0"},
+        "channels": [
+            {
+                "channel_id": PAID_CHANNEL,
+                "miner": MINER,
+                "escrow": str(5 * FLOP),
+                "status": "settled",
+                "payment_status": "PAID",
+                "opened_at": 1_796_159_000_000,
+                "updated_at": 1_796_159_100_000,
+                "model_name": "Qwen/Qwen3-8B",
+                "miner_paid": str(425 * 10**16),
+            },
+            {
+                "channel_id": CHANNEL,
+                "miner": OTHER_MINER,
+                "escrow": str(FLOP),
+                "status": "timedout",
+                "payment_status": "REFUNDED",
+                "opened_at": 1_796_150_000_000,
+                "updated_at": 1_796_150_300_000,
+            },
+        ],
+        "faucet": {"last_claim_at": 1_796_200_000_000, "claims_24h": 1},
+        "explorer_url": "https://explorer.example",
+    }
+    monkeypatch.setattr(tools.FLOP_CLIENT, "get_activity", AsyncMock(return_value=body))
+    result = asyncio.run(tools.flop_activity(limit=5))
+    assert result["ok"]
+    out = result["result"]
+    assert out["balance_flop"] == "0.159"
+    assert out["spend"] == {
+        "paid_sessions": 1,
+        "refunded_sessions": 1,
+        "paid_flop": "5",
+        "last_paid_at": 1_796_159_100,
+    }
+    assert [s["outcome"] for s in out["sessions"]] == ["paid", "refunded"]
+    assert out["sessions"][0]["cost_flop"] == "5"
+    assert out["faucet"] == {"last_claim_at": 1_796_200_000, "claims_24h": 1}
+    assert out["degraded"] is False
+
+
+def test_status_counts_a_spend_made_elsewhere(monkeypatch):
+    # The faucet asked for a spend; this box made none, but the account paid for a
+    # session since (another box or tool), so the status no longer says waiting.
+    faucet_state = {
+        ADDRESS: {"spend_required_since": 1_000, "last_refusal": "agent_spend_missing"}
+    }
+    state.update_state(faucet=faucet_state)
+    assert faucet.waiting_for_spend(ADDRESS)
+    monkeypatch.setattr(spend, "last_paid_at_on_chain", AsyncMock(return_value=2_000))
+    assert not asyncio.run(faucet.still_waiting_for_spend(ADDRESS))
+    assert not faucet.waiting_for_spend(ADDRESS)

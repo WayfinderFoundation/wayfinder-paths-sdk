@@ -17,7 +17,7 @@ from typing import Any
 
 import httpx
 
-from wayfinder_paths.core.flop import state
+from wayfinder_paths.core.flop import spend, state
 from wayfinder_paths.core.flop.account import (
     account_id_from_public_key,
     recover_compressed_public_key,
@@ -43,7 +43,8 @@ SHARED_ADDRESS_HINT = (
 )
 SPEND_NEEDED_MESSAGE = (
     "The testnet faucet gives the next grant only after the last one has been spent "
-    "on inference. The job asks again after this account's next FLOP spend."
+    "on inference. The job asks again once the account has paid for a session, "
+    "from this box or anywhere else."
 )
 TRANSFER_PENDING_MESSAGE = (
     "The faucet sent the grant, but its transfer is not final yet. The same claim is "
@@ -269,6 +270,24 @@ def waiting_for_spend(address: str) -> bool:
     return bool(since) and state.last_spend_at() <= int(since)
 
 
+async def still_waiting_for_spend(address: str) -> bool:
+    """`waiting_for_spend`, but a session the account paid for since the faucet asked
+    also counts, wherever it was opened: this box's ledger only knows its own spends.
+    When the account's channels can't be read, this box's ledger decides."""
+    if not waiting_for_spend(address):
+        return False
+    since = int(_record(address).get("spend_required_since") or 0)
+    paid_at = await spend.last_paid_at_on_chain()
+    if paid_at is None or paid_at <= since:
+        return True
+    record = _record(address)
+    record.update(spend_required_since=None, last_refusal=None, last_paid_at=paid_at)
+    faucet_state = state.read_state().get("faucet", {})
+    faucet_state[address] = record
+    state.update_state(faucet=faucet_state)
+    return False
+
+
 async def collect_if_due(
     signer: FlopSigner, network: FlopNetwork, *, now: float | None = None
 ) -> FaucetResult:
@@ -285,7 +304,7 @@ async def collect_if_due(
             message="the last grant or refusal is too recent",
             retry_at=eligible_at,
         )
-    if not pending and waiting_for_spend(address):
+    if not pending and await still_waiting_for_spend(address):
         return FaucetResult(
             granted=False,
             reason="agent_spend_missing",
