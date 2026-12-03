@@ -12,6 +12,10 @@ Added
    - **Faucet job**: `flop_connect` schedules an hourly `flop-faucet` runner job. It collects the daily Testnet faucet grant, recovers escrow and, because the faucet sends the next grant only after the last one is spent, spends the balance above a 0.3 FLOP fee reserve on small inference turns (at most five sessions a run).
    - **Transactions** are mortal (64 blocks from a finalized checkpoint) and are not signed while the node's finalized head is far from the local clock.
 
+Fixed
+
+1. **Hyperliquid HIP-3 price ticks**: `HyperliquidAdapter.get_price_decimals` treated HIP-3 perp asset ids (110000 and up) as spot and allowed `8 - szDecimals` decimals instead of `6 - szDecimals`, so `get_valid_order_price` and the `hyperliquid_place_order` price check passed prices that Hyperliquid rejects as off-tick.
+
 ## [0.11.2] - 2026-11-12
 
 Everything merged from #784 through #867 since `v0.11.1`. Path publishing needs this release: review rejects skill exports built by 0.11.1.
