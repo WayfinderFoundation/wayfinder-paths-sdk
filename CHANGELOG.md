@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+Added
+
+1. **FLOP network** (Shells only): `flop_*` MCP tools give the user's agent its own FLOP Testnet account and let it buy inference there. Adds the `substrate-interface` dependency.
+   - **Account**: `flop_connect` makes a dedicated strategy wallet the account's key. Every transaction is signed through Wayfinder's FLOP route, which allows only compute-channel calls and capped transfers. `flop_status` shows the address, balance, caps, locked escrow, miner health and why the account can or cannot spend; `flop_activity` lists the account's sessions and what they cost.
+   - **Inference**: `flop_infer` opens a compute channel from the user's own account with a miner from `system.flop.miners` or, when none is configured, from Wayfinder's list of Testnet miners, and only for the model that miner says it serves. Nothing the miner returns is used until its receipt verifies against the enclave key and model identity committed on chain (the flow is checked against the FLOP yellow paper's published wire vectors), and the miner's text reaches the agent marked as untrusted. `flop_subagent` and the hidden `wayfinder-flop` agent run small text tasks on FLOP models; `flop_models` and `flop_estimate` list the models and the most a call can cost.
+   - **Spend**: each session escrows at least the miner's minimum (listed, or learned when a miner refuses a lower escrow) and never more than the caps, `system.flop.per_call_flop` (default 5 FLOP) and `system.flop.daily_flop` (default 50 FLOP). A miner that fails a session is skipped for 6 hours, then 12, then at most 24; miners that recently served the box are tried first.
+   - **Recovery**: each channel is recorded under `.wayfinder/flop/` before its open is broadcast, so escrow a session could not release (the miner never acknowledged, the process stopped, a forced settlement is in its challenge window) is reclaimed once the chain allows it: at the start of each `flop_infer`, in the hourly job, or with `flop_recover`.
+   - **Faucet job**: `flop_connect` schedules an hourly `flop-faucet` runner job. It collects the daily Testnet faucet grant, recovers escrow and, because the faucet sends the next grant only after the last one is spent, spends the balance above a 0.3 FLOP fee reserve on small inference turns (at most five sessions a run).
+   - **Transactions** are mortal (64 blocks from a finalized checkpoint) and are not signed while the node's finalized head is far from the local clock.
+
 ## [0.11.2] - 2026-11-12
 
 Everything merged from #784 through #867 since `v0.11.1`. Path publishing needs this release: review rejects skill exports built by 0.11.1.

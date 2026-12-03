@@ -62,11 +62,35 @@ The `config.json` file has three main sections:
 | `api_key` | Yes | Wayfinder API key (sent as `X-API-KEY` header) |
 | `api_base_url` | No | API endpoint (default: `https://wayfinder.ai/api/v1`) |
 | `etherscan_api_key` | No | Etherscan V2 API key (used for Solidity contract verification) |
+| `flop` | No | FLOP Testnet settings: `miners` (map of miner address to `{"endpoint": <HTTPS session endpoint>, "model": <model slug it serves>}`, for inference bought from your own FLOP account), `per_call_flop` (default `5`), `daily_flop` (default `50`), `rpc_url` |
 | `polymarket_builder_code` | No | Optional Polymarket v2 builder code for order attribution / builder rewards when builder support is enabled |
 
 The API key is automatically loaded and included in all API requests (including Gorlami dry-runs). You don't need to pass it explicitly to strategies or clients.
 
 `system.etherscan_api_key` is optional — it is only used when deploying contracts with `verify=true` (deploy still succeeds without it).
+
+`system.flop` is optional and only used on a Shell. FLOP Testnet has no hosted gateway, so `flop_infer` runs a direct session with a miner: one from `system.flop.miners` when that is set, otherwise one from Wayfinder's list of Testnet miners. With neither it returns `flop_no_miner_endpoint`. `FLOP_MINER_ADDRESS`, `FLOP_MINER_ENDPOINT` and `FLOP_MINER_MODEL` set one miner from the environment.
+
+Give each configured miner the model it serves:
+
+```json
+{
+  "system": {
+    "flop": {
+      "miners": {
+        "<miner FLOP address>": {
+          "endpoint": "https://miner.example",
+          "model": "qwen/qwen3-8b"
+        }
+      }
+    }
+  }
+}
+```
+
+A miner does not acknowledge a session for a model it does not serve, and the escrow then stays locked until the channel expires (about two minutes, after which it is reclaimed automatically). So a session is only opened with the model a miner says it serves. An endpoint string with no model (`{"<address>": "https://..."}`) is also accepted; such a miner is used only by calls that name the model (`flop_infer(model=...)`), never by the recurring spend job.
+
+Channels a session could not close (the miner never acknowledged, the process stopped mid-session) are recorded under `.wayfinder/flop/` before each channel is opened and reclaimed once the chain allows: at the start of the next `flop_infer`, in the hourly `flop-faucet` job, or with `flop_recover`. `flop_status` shows the locked escrow and when it returns. A miner that fails a session is skipped for 6 hours (12, then at most 24, if it keeps failing); miners that recently served this box are tried first.
 
 ## Strategy Configuration
 
