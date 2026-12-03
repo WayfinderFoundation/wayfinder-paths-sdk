@@ -208,6 +208,20 @@ class TestHyperliquidAdapter:
             decimals = adapter.get_sz_decimals(0)
             assert decimals == 4
 
+    def test_hip3_perp_uses_perp_price_decimals(
+        self, adapter, mock_info, _patch_adapter
+    ):
+        # HL docs: HIP-3 asset = 100000 + perp_dex_index * 10000 + index
+        # (test:ABC -> 110000); perps allow 6 - szDecimals decimals, so with
+        # szDecimals = 1 "0.01234 is valid but 0.012345 is not".
+        mock_info.asset_to_sz_decimals = {0: 1, 10000: 1, 110000: 1, 120003: 1}
+        with _patch_adapter():
+            for perp_id in (0, 110000, 120003):
+                assert adapter.get_price_decimals(perp_id) == 5
+                assert adapter.get_valid_order_price(perp_id, 0.012345) == 0.01234
+            assert adapter.get_price_decimals(10000) == 7
+            assert adapter.get_valid_order_price(10000, 0.012345) == 0.012345
+
     def test_get_sz_decimals_unknown_asset(self, adapter, mock_info, _patch_adapter):
         with _patch_adapter():
             with pytest.raises(ValueError, match="Unknown asset_id"):

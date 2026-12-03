@@ -225,7 +225,10 @@ class HyperliquidAdapter(BaseAdapter):
         return aggregator(successes)
 
     def get_price_decimals(self, asset_id: int) -> int:
-        is_spot = asset_id >= 10_000
+        # Spot ids are 10000 + spot index. HIP-3 perps start at 110000
+        # (100000 + perp_dex_index * 10000 + index) and keep the perp
+        # MAX_DECIMALS of 6.
+        is_spot = 10_000 <= asset_id < 110_000
         max_decimals = 6 if not is_spot else 8
         # HIP-4 outcome prices live in (0, 1) with a fixed 0.00001 tick — the
         # spot MAX_DECIMALS=8 over-allows and triggers "Price must be divisible
