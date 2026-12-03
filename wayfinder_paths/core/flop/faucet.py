@@ -10,9 +10,13 @@ still be dropped.
 
 from __future__ import annotations
 
+import math
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -58,6 +62,8 @@ TRANSFER_PENDING_MESSAGE = (
     "The faucet sent the grant, but its transfer is not final yet. The same claim is "
     "repeated until the faucet reports it finalized; it cannot pay twice."
 )
+# The longest wait a faucet answer (Retry-After or retryAfterSeconds) is taken at.
+MAX_RETRY_AFTER_SECONDS = 7 * 24 * 3600
 TIMEOUT_SECONDS = 60
 MAX_RESPONSE_BYTES = 64 * 1024
 NONCE_PATTERN = re.compile(r"^(0|[1-9][0-9]{0,18})$")
@@ -70,7 +76,8 @@ class FaucetIdentityError(Exception):
 @dataclass(frozen=True)
 class FaucetResult:
     granted: bool
-    amount_flop: float = 0
+    # None when the faucet's answer gave no readable amount.
+    amount_flop: float | None = 0
     tx_hash: str | None = None
     transfer_status: str | None = None
     reason: str | None = None
@@ -97,20 +104,21 @@ def _json(response: httpx.Response) -> dict[str, Any]:
     return body
 
 
-async def _get(network: FlopNetwork, path: str) -> dict[str, Any]:
-    async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
-        response = await client.get(f"{network.faucet_url}{path}")
-        response.raise_for_status()
-        return _json(response)
+async def _get(
+    client: httpx.AsyncClient, network: FlopNetwork, path: str
+) -> dict[str, Any]:
+    response = await client.get(f"{network.faucet_url}{path}")
+    response.raise_for_status()
+    return _json(response)
 
 
-async def limits(network: FlopNetwork) -> dict[str, Any]:
-    return await _get(network, "/limits")
+async def limits(client: httpx.AsyncClient, network: FlopNetwork) -> dict[str, Any]:
+    return await _get(client, network, "/limits")
 
 
-async def check_identity(network: FlopNetwork) -> None:
+async def check_identity(client: httpx.AsyncClient, network: FlopNetwork) -> None:
     """The faucet must say it serves this network's genesis before we sign or ask."""
-    chain = await _get(network, "/chain")
+    chain = await _get(client, network, "/chain")
     if (
         chain.get("network") != network.name
         or str(chain.get("genesisHash", "")).lower() != network.genesis_hash
@@ -133,6 +141,36 @@ def _unknown(current: int) -> FaucetResult:
     )
 
 
+def _amount(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return None
+    return amount if math.isfinite(amount) and amount >= 0 else None
+
+
+def _retry_at(value: Any, current: int) -> int | None:
+    """When to ask again: `value` is seconds or an HTTP-date (RFC 9110), and the wait
+    is clamped to 0..MAX_RETRY_AFTER_SECONDS. None when there is no readable wait."""
+    if not value or isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        try:
+            when = parsedate_to_datetime(str(value))
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        seconds = when.timestamp() - current
+    if math.isnan(seconds):
+        return None
+    return current + int(min(max(seconds, 0), MAX_RETRY_AFTER_SECONDS))
+
+
 def _classify(
     response: httpx.Response, body: dict[str, Any], current: int
 ) -> FaucetResult:
@@ -140,7 +178,7 @@ def _classify(
         status = body.get("status")
         return FaucetResult(
             granted=True,
-            amount_flop=float(body.get("amount", 0)),
+            amount_flop=_amount(body.get("amount", 0)),
             tx_hash=body.get("txHash"),
             transfer_status=status if status in ("included", "finalized") else None,
         )
@@ -155,7 +193,7 @@ def _classify(
         reason=reason,
         message=message,
         action=action,
-        retry_at=current + int(float(retry_after)) if retry_after else None,
+        retry_at=_retry_at(retry_after, current),
     )
 
 
@@ -172,6 +210,7 @@ async def _claim_signature(
 
 
 async def claim(
+    client: httpx.AsyncClient,
     signer: FlopSigner,
     network: FlopNetwork = TESTNET,
     *,
@@ -190,15 +229,14 @@ async def claim(
         pending = {"nonce": nonce, "signature": signature}
         _save_pending(signer.address, pending)
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
-            response = await client.post(
-                f"{network.faucet_url}{AGENT_CLAIM_PATH}",
-                json={
-                    "address": signer.address,
-                    "nonce": pending["nonce"],
-                    "signature": pending["signature"],
-                },
-            )
+        response = await client.post(
+            f"{network.faucet_url}{AGENT_CLAIM_PATH}",
+            json={
+                "address": signer.address,
+                "nonce": pending["nonce"],
+                "signature": pending["signature"],
+            },
+        )
         body = _json(response)
     except (httpx.HTTPError, ValueError):
         return _unknown(current), pending
@@ -255,12 +293,21 @@ async def claim(
     return result, None
 
 
+def _update_record(address: str, change: Callable[[dict[str, Any]], None]) -> None:
+    """Apply `change` to `address`'s faucet record under the state lock."""
+
+    def apply(current: dict[str, Any]) -> None:
+        faucet_state = dict(current.get("faucet") or {})
+        record = dict(faucet_state.get(address) or {})
+        change(record)
+        faucet_state[address] = record
+        current["faucet"] = faucet_state
+
+    state.mutate_state(apply)
+
+
 def _save_pending(address: str, pending: dict[str, str] | None) -> None:
-    faucet_state = state.read_state().get("faucet", {})
-    record = dict(faucet_state.get(address, {}))
-    record["pending_claim"] = pending
-    faucet_state[address] = record
-    state.update_state(faucet=faucet_state)
+    _update_record(address, lambda record: record.update(pending_claim=pending))
 
 
 def _per_ip_refusal(status: int, reason: str, message: str) -> bool:
@@ -291,21 +338,31 @@ def waiting_for_spend(address: str) -> bool:
     return bool(since) and state.last_spend_at() <= int(since)
 
 
-async def still_waiting_for_spend(address: str) -> bool:
+async def still_waiting_for_spend(
+    address: str, activity: dict[str, Any] | None = None
+) -> bool:
     """`waiting_for_spend`, but a session the account paid for since the faucet asked
     also counts, wherever it was opened: this box's ledger only knows its own spends.
-    When the account's channels can't be read, this box's ledger decides."""
+    When the account's channels can't be read, this box's ledger decides.
+
+    `activity` is the account's activity already fetched from the backend ({} when it
+    could not be read); without it, it is fetched here when needed."""
     if not waiting_for_spend(address):
         return False
     since = int(_record(address).get("spend_required_since") or 0)
-    paid_at = await spend.last_paid_at_on_chain()
+    paid_at = (
+        spend.last_paid_at_in(activity)
+        if activity is not None
+        else await spend.last_paid_at_on_chain()
+    )
     if paid_at is None or paid_at <= since:
         return True
-    record = _record(address)
-    record.update(spend_required_since=None, last_refusal=None, last_paid_at=paid_at)
-    faucet_state = state.read_state().get("faucet", {})
-    faucet_state[address] = record
-    state.update_state(faucet=faucet_state)
+    _update_record(
+        address,
+        lambda record: record.update(
+            spend_required_since=None, last_refusal=None, last_paid_at=paid_at
+        ),
+    )
     return False
 
 
@@ -332,46 +389,60 @@ async def collect_if_due(
             message=SPEND_NEEDED_MESSAGE,
             action="spend_first",
         )
-    await check_identity(network)
-    faucet_limits = (await limits(network)).get("faucet", {})
-    if faucet_limits.get("status") != "open" and not pending:
-        return FaucetResult(
-            granted=False,
-            reason="faucet_closed",
-            message=f"faucet status is {faucet_limits.get('status')!r}",
+    async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS) as client:
+        await check_identity(client, network)
+        faucet_limits = (await limits(client, network)).get("faucet", {})
+        if faucet_limits.get("status") != "open" and not pending:
+            return FaucetResult(
+                granted=False,
+                reason="faucet_closed",
+                message=f"faucet status is {faucet_limits.get('status')!r}",
+            )
+        claim_path = (faucet_limits.get("agent") or {}).get("claimPath")
+        if claim_path != AGENT_CLAIM_PATH:
+            return FaucetResult(
+                granted=False,
+                reason="faucet_closed",
+                message=f"the faucet offers no agent claims (claim path {claim_path!r})",
+            )
+        result, keep = await claim(
+            client, signer, network, pending=pending, now=current
         )
-    claim_path = (faucet_limits.get("agent") or {}).get("claimPath")
-    if claim_path != AGENT_CLAIM_PATH:
-        return FaucetResult(
-            granted=False,
-            reason="faucet_closed",
-            message=f"the faucet offers no agent claims (claim path {claim_path!r})",
-        )
-    result, keep = await claim(signer, network, pending=pending, now=current)
-    record = _record(address)
-    record["pending_claim"] = keep
-    if result.granted:
-        record.update(
-            last_grant_at=current,
-            retry_at=None,
-            last_amount=result.amount_flop,
-            last_tx_hash=result.tx_hash,
-            spend_required_since=None,
-            last_refusal=None,
-        )
-    elif result.reason == "agent_spend_missing":
-        record.update(spend_required_since=current, retry_at=None)
-        record["last_refusal"] = result.reason
-    else:
-        hold = (
-            FIX_REQUEST_HOLD_SECONDS
-            if result.action == "fix_request"
-            else UNKNOWN_HOLD_SECONDS
-        )
-        # Without a wait from the faucet, hold off rather than ask again at once.
-        record.update(retry_at=result.retry_at or current + hold)
-        record["last_refusal"] = result.reason
-    faucet_state = state.read_state().get("faucet", {})
-    faucet_state[address] = record
-    state.update_state(faucet=faucet_state)
+
+    def settle(record: dict[str, Any]) -> None:
+        record["pending_claim"] = keep
+        if result.granted:
+            record.update(
+                last_grant_at=current,
+                retry_at=None,
+                last_amount=result.amount_flop,
+                last_tx_hash=result.tx_hash,
+                spend_required_since=None,
+                last_refusal=None,
+            )
+        elif result.reason == "agent_spend_missing":
+            record.update(spend_required_since=current, retry_at=None)
+            record["last_refusal"] = result.reason
+        else:
+            hold = (
+                FIX_REQUEST_HOLD_SECONDS
+                if result.action == "fix_request"
+                else UNKNOWN_HOLD_SECONDS
+            )
+            # Without a wait from the faucet, hold off rather than ask again at once.
+            record.update(retry_at=result.retry_at or current + hold)
+            record["last_refusal"] = result.reason
+
+    _update_record(address, settle)
     return result
+
+
+async def collect_or_report(signer: FlopSigner, network: FlopNetwork) -> FaucetResult:
+    """`collect_if_due`, with a faucet that cannot be reached or read (or that serves
+    another network) reported as reason "faucet_unavailable" instead of raised."""
+    try:
+        return await collect_if_due(signer, network)
+    except (httpx.HTTPError, ValueError, FaucetIdentityError) as exc:
+        return FaucetResult(
+            granted=False, reason="faucet_unavailable", message=str(exc)[:200]
+        )

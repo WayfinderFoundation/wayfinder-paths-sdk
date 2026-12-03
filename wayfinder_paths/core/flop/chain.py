@@ -51,6 +51,18 @@ class FlopChainError(Exception):
     pass
 
 
+# What a dropped or failing connection to the node raises. Reads retry these once on a
+# fresh connection; a second failure reaches the caller as one of them.
+CONNECTION_ERRORS = (
+    ConnectionError,
+    OSError,
+    WebSocketException,
+    SubstrateRequestException,
+)
+# Everything a FlopChain read fails with on a bad node or connection.
+CHAIN_ERRORS = (FlopChainError, *CONNECTION_ERRORS)
+
+
 class FlopStaleHeadError(FlopChainError):
     """The node's finalized head is too far from the local clock to anchor an era."""
 
@@ -163,17 +175,11 @@ class FlopChain:
             self._substrate = None
 
     def _retrying(self, operation):
-        """A dropped websocket is reconnected once; a second failure is the caller's."""
+        """A dropped websocket is reconnected once; a second failure is the caller's.
+        Only for reads and preparing a transaction: never for sending one."""
         try:
             return operation(self._connect())
-        except (
-            ConnectionError,
-            OSError,
-            WebSocketException,
-            SubstrateRequestException,
-        ) as first:
-            if isinstance(first, SubstrateRequestException) and "1010" in str(first):
-                raise
+        except CONNECTION_ERRORS:
             self.close()
             return operation(self._connect())
 
@@ -246,9 +252,7 @@ class FlopChain:
         return ChannelView(
             block=block,
             channel=Channel(
-                state=raw["state"]
-                if isinstance(raw["state"], str)
-                else next(iter(raw["state"])),
+                state=_variant(raw["state"]),
                 agent=raw["agent"],
                 miner=raw["miner"],
                 agent_key=_bytes(raw["agent_key"]),
@@ -283,15 +287,11 @@ class FlopChain:
 
         return await self._run(read)
 
-    async def resolve_model_identity(
-        self, model: str, *, advertised: ModelIdentity | None = None
-    ) -> ModelIdentity:
+    async def resolve_model_identity(self, model: str) -> ModelIdentity:
         """The one verified registry entry `model` names; ambiguity is an error."""
-        return await self._run(lambda s: self._resolve_identity(s, model, advertised))
+        return await self._run(lambda s: self._resolve_identity(s, model))
 
-    def _resolve_identity(
-        self, s: SubstrateInterface, model: str, advertised: ModelIdentity | None
-    ) -> ModelIdentity:
+    def _resolve_identity(self, s: SubstrateInterface, model: str) -> ModelIdentity:
         head = s.get_chain_finalised_head()
         wanted = model.lower()
         candidates: list[ModelIdentity] = []
@@ -303,10 +303,7 @@ class FlopChain:
                 continue
             model_hash = _bytes(storage_key.value)
             name = _text(value["model_name"])
-            if advertised is not None:
-                if model_hash != advertised.model_hash:
-                    continue
-            elif not (
+            if not (
                 "0x" + model_hash.hex() == wanted
                 or name.lower() == wanted
                 or name.split("/")[-1].lower() == wanted.split("/")[-1]
@@ -321,16 +318,11 @@ class FlopChain:
             if not policies:
                 continue
             allowed = [_bytes(p) for p in policies]
-            if advertised is not None:
-                policy = advertised.decode_policy_hash
-            else:
-                policy = allowed[0] if len(allowed) == 1 else None
-            if policy is None or policy not in allowed:
+            if len(allowed) != 1:
                 continue
+            policy = allowed[0]
             for precision_name in value["supported_precisions"]:
                 code = PRECISIONS.index(_variant(precision_name))
-                if advertised is not None and code != advertised.precision:
-                    continue
                 root = s.query(
                     "ModelRegistry",
                     "MeasuredRoots",
@@ -340,8 +332,6 @@ class FlopChain:
                 if root is None:
                     continue
                 measured_root = _bytes(root)
-                if advertised is not None and measured_root != advertised.measured_root:
-                    continue
                 candidates.append(
                     ModelIdentity(
                         requested_slug=model,

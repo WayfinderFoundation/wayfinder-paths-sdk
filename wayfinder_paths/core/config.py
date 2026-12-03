@@ -257,8 +257,9 @@ def get_flop_config() -> dict[str, Any]:
     endpoint it serves direct sessions on and the model it serves. The config may give
     either that object or just the endpoint string, in which case ``model`` is None and
     the miner is used only by calls that name a model. When set, inference uses only
-    these miners; otherwise it uses the miners Wayfinder lists. The default caps match
-    the per-call and daily caps Wayfinder signs for.
+    these miners; otherwise it uses the miners Wayfinder lists. The per-call default
+    matches the 5 FLOP per-call cap Wayfinder signs for; Wayfinder sets no daily cap on
+    Testnet by default, so ``daily_flop`` (default 50) is this box's own limit.
     """
     flop = CONFIG.get("system", {}).get("flop", {})
     miners = {

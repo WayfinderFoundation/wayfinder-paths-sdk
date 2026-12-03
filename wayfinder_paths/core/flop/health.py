@@ -88,12 +88,6 @@ def record_failure(account: str, kind: str, now: float | None = None) -> None:
     _update(account, change)
 
 
-def cooling_until(account: str, now: float | None = None) -> int | None:
-    """When `account`'s cooldown ends, or None when it may be used now."""
-    until = int((_records().get(account) or {}).get("cooldown_until") or 0)
-    return until if until > _now(now) else None
-
-
 def _tier(record: dict[str, Any] | None, now: int) -> int:
     if not record:
         return 1

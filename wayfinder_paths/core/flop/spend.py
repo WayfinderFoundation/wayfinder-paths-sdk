@@ -8,28 +8,33 @@ what this box paid.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import httpx
 
 from wayfinder_paths.core.clients.FlopClient import FLOP_CLIENT
-from wayfinder_paths.core.flop.account import raw_to_flop
+from wayfinder_paths.core.flop.account import RAW_PER_FLOP, parse_uint, raw_to_flop
 
 PAID = "PAID"
 REFUNDED = "REFUNDED"
+# Never spent on inference: it pays the fees of opening and closing channels and of
+# recovering one. The faucet job keeps it; a session can escrow the rest.
+FEE_RESERVE_RAW = 3 * RAW_PER_FLOP // 10
 
 
 def _raw(value: Any) -> int:
     """A raw amount from the backend (a decimal string), or 0 when absent or garbled."""
-    if isinstance(value, int) and value >= 0:
-        return value
-    if isinstance(value, str) and value.isdigit():
-        return int(value)
-    return 0
+    return parse_uint(value) or 0
 
 
-def _seconds(ms: Any) -> int | None:
-    return int(ms) // 1000 if isinstance(ms, int | float) and ms > 0 else None
+def seconds_from_ms(ms: Any) -> int | None:
+    """Epoch seconds from the backend's epoch milliseconds; None when absent or garbled."""
+    if isinstance(ms, bool) or not isinstance(ms, int | float):
+        return None
+    if not (math.isfinite(ms) and ms > 0):
+        return None
+    return int(ms) // 1000
 
 
 def _outcome(channel: dict[str, Any]) -> str:
@@ -58,8 +63,10 @@ def session(channel: dict[str, Any]) -> dict[str, Any]:
         "escrow_flop": raw_to_flop(escrow),
         "cost_flop": raw_to_flop(escrow if outcome == "paid" else 0),
         "miner_paid_flop": raw_to_flop(_raw(channel.get("miner_paid"))),
-        "opened_at": _seconds(channel.get("opened_at")),
-        "ended_at": _seconds(channel.get("updated_at")) if outcome != "open" else None,
+        "opened_at": seconds_from_ms(channel.get("opened_at")),
+        "ended_at": seconds_from_ms(channel.get("updated_at"))
+        if outcome != "open"
+        else None,
     }
 
 
@@ -81,7 +88,7 @@ def summarize(channels: list[dict[str, Any]]) -> dict[str, Any]:
 def last_paid_at(channels: list[dict[str, Any]]) -> int | None:
     """When the latest paid session settled (epoch seconds), or None if none did."""
     times = [
-        _seconds(c.get("updated_at")) or _seconds(c.get("opened_at"))
+        seconds_from_ms(c.get("updated_at")) or seconds_from_ms(c.get("opened_at"))
         for c in channels
         if isinstance(c, dict) and _outcome(c) == "paid"
     ]
@@ -89,13 +96,29 @@ def last_paid_at(channels: list[dict[str, Any]]) -> int | None:
     return max(known) if known else None
 
 
+async def account_activity() -> dict[str, Any]:
+    """The account's recent activity from the backend; {} when it can't say right now."""
+    try:
+        body = await FLOP_CLIENT.get_activity(limit=20)
+    except (httpx.HTTPError, ValueError, RuntimeError):
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def channels_in(activity: dict[str, Any]) -> list[dict[str, Any]]:
+    channels = activity.get("channels")
+    if not isinstance(channels, list):
+        return []
+    return [c for c in channels if isinstance(c, dict)]
+
+
+def last_paid_at_in(activity: dict[str, Any]) -> int | None:
+    """`last_paid_at` over the channels in `activity`."""
+    return last_paid_at(channels_in(activity))
+
+
 async def last_paid_at_on_chain() -> int | None:
     """When the account last paid for a settled session, from any box or tool. None when
     it never has, or when the backend can't say right now (the caller then keeps what
     it knew)."""
-    try:
-        body = await FLOP_CLIENT.get_activity(limit=20)
-    except (httpx.HTTPError, ValueError, RuntimeError):
-        return None
-    channels = body.get("channels") if isinstance(body, dict) else None
-    return last_paid_at(channels) if isinstance(channels, list) else None
+    return last_paid_at_in(await account_activity())

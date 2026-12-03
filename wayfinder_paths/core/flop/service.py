@@ -6,6 +6,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any
 
+import httpx
+
 from wayfinder_paths.core.clients.FlopClient import FLOP_CLIENT
 from wayfinder_paths.core.config import get_flop_config
 from wayfinder_paths.core.flop import health, miner_list, recovery, state
@@ -41,6 +43,23 @@ class FlopError(Exception):
         self.details = details
 
 
+def backend_refusal(exc: httpx.HTTPStatusError) -> dict[str, Any]:
+    """The Wayfinder backend's refusal as {status, code, error}: its JSON body names why
+    (for example code "flop_limit_exceeded" on a 403), which the HTTP status alone does
+    not. A body that is not a JSON object is reported by its status."""
+    try:
+        body = exc.response.json()
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    return {
+        "status": exc.response.status_code,
+        "code": str(body.get("code") or f"http_{exc.response.status_code}"),
+        "error": str(body.get("error") or "")[:200],
+    }
+
+
 @dataclass(frozen=True)
 class Inference:
     text: str
@@ -53,7 +72,6 @@ class Inference:
     miner: str | None = None
     settlement: str | None = None
     transaction: str | None = None
-    request_id: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {k: v for k, v in asdict(self).items() if v is not None}
@@ -91,11 +109,32 @@ def chain_for(account: dict[str, Any]) -> FlopChain:
     )
 
 
+def _configured_raw(config: dict[str, Any], key: str) -> int:
+    try:
+        return flop_to_raw(config[key])
+    except ValueError as exc:
+        raise FlopError(
+            "flop_invalid_config",
+            f"system.flop.{key} must be a non-negative FLOP amount with at most 18 "
+            f"decimal places, not {config[key]!r}.",
+        ) from exc
+
+
 def spend_ceiling_raw(max_cost_flop: str | None) -> int:
     config = get_flop_config()
-    per_call = flop_to_raw(config["per_call_flop"])
-    ceiling = min(flop_to_raw(max_cost_flop), per_call) if max_cost_flop else per_call
-    remaining_today = flop_to_raw(config["daily_flop"]) - state.spent_today()
+    per_call = _configured_raw(config, "per_call_flop")
+    if max_cost_flop:
+        try:
+            ceiling = min(flop_to_raw(max_cost_flop), per_call)
+        except ValueError as exc:
+            raise FlopError(
+                "invalid_argument",
+                "max_cost_flop must be a non-negative FLOP amount with at most 18 "
+                f"decimal places, not {max_cost_flop!r}.",
+            ) from exc
+    else:
+        ceiling = per_call
+    remaining_today = _configured_raw(config, "daily_flop") - state.spent_today()
     if remaining_today <= 0:
         raise FlopError(
             "flop_daily_cap_reached",
@@ -112,15 +151,7 @@ class _Candidate:
     min_escrow_raw: int
 
 
-@dataclass(frozen=True)
-class _Offered:
-    account: str
-    endpoint: str
-    model: str | None
-    min_escrow_raw: int
-
-
-async def _offered_miners(miner: str | None) -> list[_Offered]:
+async def _offered_miners(miner: str | None) -> list[miner_list.ListedMiner]:
     """The miners this box may use: system.flop.miners when set, else Wayfinder's list."""
     configured: dict[str, dict[str, str | None]] = get_flop_config()["miners"]
     if configured:
@@ -134,7 +165,7 @@ async def _offered_miners(miner: str | None) -> list[_Offered]:
         # miner on the same host. A box never is one, and its loopback ports are its own
         # services, so only a public HTTPS endpoint is accepted here.
         offered = [
-            _Offered(
+            miner_list.ListedMiner(
                 account,
                 entry["endpoint"] or "",
                 entry["model"],
@@ -158,7 +189,7 @@ async def _offered_miners(miner: str | None) -> list[_Offered]:
             "miner list, which lists none right now.",
         )
     offered = [
-        _Offered(
+        miner_list.ListedMiner(
             m.account,
             m.endpoint,
             m.model,
@@ -405,8 +436,11 @@ def _failure_kind(exc: DirectSessionError) -> str:
 def _minimum_after_refusal(refusal: MinerRefusedError, escrow_raw: int) -> int:
     """What a miner that refused `escrow_raw` as too low is known to want: the minimum it
     states, and in any case more than it was offered."""
-    stated = refusal.min_flop_per_turn
-    return max(flop_to_raw(stated) if stated else 0, escrow_raw + 1)
+    try:
+        stated = flop_to_raw(refusal.min_flop_per_turn or 0)
+    except ValueError:  # finer than FLOP's 18 decimals: no usable minimum
+        stated = 0
+    return max(stated, escrow_raw + 1)
 
 
 def direct_escrow_raw(ceiling_raw: int) -> int:
@@ -469,6 +503,9 @@ async def _direct(
                 ),
                 miner=miner,
                 escrow=str(escrow_raw),
+                # A forced settlement's escrow comes back only through `finalize`,
+                # which the chain allows after this block.
+                challenge_end=exc.challenge_end,
             )
         state.record_activity(
             {

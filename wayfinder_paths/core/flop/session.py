@@ -88,7 +88,9 @@ class DirectSessionError(Exception):
     `channel_id`. `recovery` is "refunded" or "force_settled" when this run got the
     escrow released or the verified work posted, and None when it could not. `refusal`
     is the miner's HTTP refusal when that is what ended the session. `acknowledged` says
-    whether the miner acknowledged the channel on chain (None when not known)."""
+    whether the miner acknowledged the channel on chain (None when not known).
+    `challenge_end` is set when this run force-settled: the rest of the escrow comes
+    back through `finalize`, which the chain allows only after that block."""
 
     def __init__(
         self,
@@ -98,12 +100,14 @@ class DirectSessionError(Exception):
         recovery: str | None = None,
         refusal: MinerRefusedError | None = None,
         acknowledged: bool | None = None,
+        challenge_end: int | None = None,
     ) -> None:
         super().__init__(f"{message} (channel {to_hex(channel_id)})")
         self.channel_id = channel_id
         self.recovery = recovery
         self.refusal = refusal
         self.acknowledged = acknowledged
+        self.challenge_end = challenge_end
 
 
 class _ReconciliationUnknown(Exception):
@@ -465,9 +469,7 @@ def _is_channel_event(
 
 
 class _DirectSession:
-    """Everything after the channel exists on chain. A channel opened from a signed
-    offer would enter here with `expected_enclave_key` set and an open event that
-    carries no ack deadline."""
+    """Everything after the force-opened channel exists on chain."""
 
     def __init__(
         self,
@@ -482,9 +484,9 @@ class _DirectSession:
         escrow: int,
         base_per_turn: int,
         endpoint: MinerEndpoint,
-        expected_enclave_key: bytes | None,
         sleep: Callable[[float], Awaitable[None]],
         now_ms: Callable[[], int],
+        ack_deadline: int | None = None,
         defer_price_refusal: bool = False,
     ) -> None:
         self.chain = chain
@@ -496,17 +498,18 @@ class _DirectSession:
         self.key = key
         self.escrow = escrow
         self.base_per_turn = base_per_turn
-        self.expected_enclave_key = expected_enclave_key
         self.sleep = sleep
         self.now_ms = now_ms
         self.miner_session: MinerSession = endpoint.session(
             channel_id, key, now_ms=now_ms
         )
-        self.ack_deadline: int | None = None
+        # From the open's included event; replaced by the finalized event's once read.
+        self.ack_deadline = ack_deadline
         self.verifier: ReceiptVerifier | None = None
         self.force_outcome_unknown = False
         self.acknowledged = False
         self.recovery: str | None = None
+        self.challenge_end: int | None = None
         self.defer_price_refusal = defer_price_refusal
 
     # ---- chain ----------------------------------------------------------------------
@@ -566,11 +569,7 @@ class _DirectSession:
                 raise RuntimeError("opened channel disappeared from finalized state")
             if channel.state == "Closed":
                 return
-            if (
-                channel.state == "PendingAck"
-                and self.ack_deadline is not None
-                and view.block > self.ack_deadline
-            ):
+            if channel.state == "PendingAck" and self._ack_expired(view.block, channel):
                 await self._submit("expire_force_open", "ForceOpenExpired")
                 self.recovery = "refunded"
                 return
@@ -584,6 +583,14 @@ class _DirectSession:
             if channel.state not in ("PendingAck", "Open"):
                 raise RuntimeError(f"cannot refund channel in {channel.state}")
             await self.sleep(POLL_SECONDS)
+
+    def _ack_expired(self, block: int, channel: Channel) -> bool:
+        """Whether a PendingAck channel is past its ack deadline. Without a known
+        deadline, the channel's lifetime stands in, so no wait is unbounded."""
+        deadline = self.ack_deadline
+        if deadline is None:
+            deadline = channel.opened_at + channel.max_duration
+        return block > deadline
 
     async def _wait_for_settlement(self, verifier: ReceiptVerifier) -> int:
         """Block until the pallet's calibrated work allowance admits the verified work;
@@ -727,7 +734,7 @@ class _DirectSession:
                 return channel
             if channel.state != "PendingAck":
                 raise RuntimeError(f"unexpected channel state {channel.state}")
-            if self.ack_deadline is not None and view.block > self.ack_deadline:
+            if self._ack_expired(view.block, channel):
                 raise RuntimeError("miner acknowledgement timed out")
             await self.sleep(POLL_SECONDS)
 
@@ -743,11 +750,6 @@ class _DirectSession:
             or opened.escrow != self.escrow
         ):
             raise RuntimeError("finalized channel identity mismatch")
-        if (
-            self.expected_enclave_key is not None
-            and opened.enclave_key != self.expected_enclave_key
-        ):
-            raise RuntimeError("offer enclave key mismatch")
 
     async def _check_miner(self, opened: Channel) -> ModelIdentity:
         """What the miner says it serves must be what the finalized channel committed."""
@@ -770,18 +772,16 @@ class _DirectSession:
             )
         return advertised
 
-    async def run(
-        self, opened_by: Submitted, open_event: str, turn_input: bytes
-    ) -> DirectSessionResult:
+    async def run(self, opened_by: Submitted, turn_input: bytes) -> DirectSessionResult:
         try:
-            return await self._run(opened_by, open_event, turn_input)
+            return await self._run(opened_by, turn_input)
         except Exception as cause:
             await self._fail(cause)
 
     async def _run(
-        self, opened_by: Submitted, open_event: str, turn_input: bytes
+        self, opened_by: Submitted, turn_input: bytes
     ) -> DirectSessionResult:
-        _, requested = await self._confirmed(opened_by, open_event)
+        _, requested = await self._confirmed(opened_by, "ForceOpenRequested")
         if "ack_deadline" in requested:
             self.ack_deadline = int(requested["ack_deadline"])
         opened = await self._wait_open()
@@ -892,8 +892,9 @@ class _DirectSession:
                 ):
                     await self._refund()
                 elif channel is None or channel.state != "Closed":
-                    await self._force_close(verifier)
+                    settlement = await self._force_close(verifier)
                     self.recovery = "force_settled"
+                    self.challenge_end = settlement.challenge_end
             else:
                 await self._refund()
         except Exception as recovery_error:
@@ -910,6 +911,7 @@ class _DirectSession:
             recovery=self.recovery,
             refusal=refusal,
             acknowledged=self.acknowledged,
+            challenge_end=self.challenge_end,
         ) from cause
 
 
@@ -1014,8 +1016,13 @@ async def run_direct_session(
     if requested is None:
         raise FlopChainError("force_open emitted no ComputeChannel.ForceOpenRequested")
     opened_id = from_hex(requested["channel_id"], 32)
+    # The channel is open from here on: nothing below may stop the session from running
+    # (and settling or refunding).
+    try:
+        ack_deadline: int | None = int(requested["ack_deadline"])
+    except (KeyError, TypeError, ValueError):
+        ack_deadline = None
     if on_open is not None:
-        deadline = requested.get("ack_deadline")
         try:
             on_open(
                 ChannelOpening(
@@ -1024,13 +1031,11 @@ async def run_direct_session(
                     miner=miner,
                     model=model,
                     escrow=max_flop_raw,
-                    ack_deadline=int(deadline) if deadline is not None else None,
+                    ack_deadline=ack_deadline,
                     opened_block=opened_by.block_number,
                 )
             )
         except Exception:  # noqa: BLE001 - the "submitting" record already covers it
-            # The channel is open: the session must run (and settle or refund) whatever
-            # happened to the record.
             pass
     session = _DirectSession(
         chain=chain,
@@ -1043,9 +1048,9 @@ async def run_direct_session(
         escrow=max_flop_raw,
         base_per_turn=base_per_turn,
         endpoint=miner_endpoint,
-        expected_enclave_key=None,
         sleep=sleep,
         now_ms=now_ms,
+        ack_deadline=ack_deadline,
         defer_price_refusal=defer_price_refusal,
     )
-    return await session.run(opened_by, "ForceOpenRequested", turn_input)
+    return await session.run(opened_by, turn_input)
