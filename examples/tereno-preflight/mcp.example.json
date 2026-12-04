@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "wayfinder": {
+      "command": "poetry",
+      "args": ["run", "python", "-m", "wayfinder_paths.mcp.server"],
+      "env": {
+        "WAYFINDER_CONFIG_PATH": "config.json"
+      }
+    },
+    "tereno": {
+      "type": "http",
+      "url": "https://www.tereno.xyz/api/mcp?via=wayfinder",
+      "headers": {
+        "x-tereno-api-key": "${TERENO_API_KEY}"
+      }
+    }
+  }
+}
