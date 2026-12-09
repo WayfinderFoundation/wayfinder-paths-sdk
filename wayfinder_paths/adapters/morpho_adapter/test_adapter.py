@@ -8,23 +8,26 @@ from wayfinder_paths.adapters.morpho_adapter.adapter import MorphoAdapter
 from wayfinder_paths.core.constants.base import MAX_UINT256
 from wayfinder_paths.core.constants.chains import CHAIN_ID_BASE
 from wayfinder_paths.core.constants.morpho_constants import MERKL_DISTRIBUTOR_ADDRESS
+from wayfinder_paths.core.constants.morpho_contracts import MORPHO_BY_CHAIN
 
 
 @pytest.mark.asyncio
 async def test_arc_market_core_is_available_but_allocator_is_explicitly_unsupported():
-    from wayfinder_paths.adapters.morpho_adapter import MorphoAdapter
-    from wayfinder_paths.core.constants.morpho_contracts import MORPHO_BY_CHAIN
-
     adapter = MorphoAdapter({})
     assert (
         await adapter._morpho_address(chain_id=5042) == MORPHO_BY_CHAIN[5042]["morpho"]
     )
+    # Decided from the SDK's constants alone: the API has no address to offer.
     with patch(
         "wayfinder_paths.adapters.morpho_adapter.adapter.MORPHO_CLIENT.get_morpho_by_chain",
-        AsyncMock(return_value={5042: MORPHO_BY_CHAIN[5042]}),
+        AsyncMock(side_effect=AssertionError("the API is not asked")),
     ):
         with pytest.raises(ValueError, match="[Aa]llocator"):
             await adapter._public_allocator_address(chain_id=5042)
+        assert (
+            await adapter._public_allocator_address(chain_id=CHAIN_ID_BASE)
+            == MORPHO_BY_CHAIN[CHAIN_ID_BASE]["public_allocator"]
+        )
 
 
 @pytest.fixture
@@ -463,9 +466,6 @@ async def test_borrow_with_jit_liquidity_atomic_uses_bundler(adapter):
     market["publicAllocatorSharedLiquidity"] = [
         {
             "assets": "1000",
-            "publicAllocator": {
-                "address": "0x9999999999999999999999999999999999999999"
-            },
             "vault": {"address": "0x8888888888888888888888888888888888888888"},
             "withdrawMarket": {"marketId": withdraw_key},
             "supplyMarket": {"marketId": market_key},
@@ -484,7 +484,7 @@ async def test_borrow_with_jit_liquidity_atomic_uses_bundler(adapter):
         patch.object(adapter, "_get_market", new=AsyncMock(side_effect=_get_market)),
         patch.object(
             adapter, "get_public_allocator_fee", new=AsyncMock(return_value=(True, 123))
-        ),
+        ) as mock_fee,
         patch.object(
             adapter,
             "_encode_data",
@@ -509,6 +509,42 @@ async def test_borrow_with_jit_liquidity_atomic_uses_bundler(adapter):
     _args, kwargs = mock_multi.await_args
     assert kwargs["calls"] == ["0xcall1", "0xcall2"]
     assert kwargs["value"] == 123
+    # The API no longer names the allocator; it is the chain's pinned one.
+    assert (
+        mock_fee.await_args.kwargs["public_allocator"]
+        == MORPHO_BY_CHAIN[CHAIN_ID_BASE]["public_allocator"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_borrow_with_jit_liquidity_needs_a_pinned_public_allocator(adapter):
+    # Arc has a Morpho deployment and no public allocator in MORPHO_BY_CHAIN.
+    market_key = "0x" + "aa" * 32
+    market = _mock_market(
+        market_key,
+        loan_addr="0x4200000000000000000000000000000000000006",
+        collateral_addr="0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    )
+    market["state"]["liquidityAssets"] = "0"
+    market["publicAllocatorSharedLiquidity"] = [
+        {
+            "assets": "1000",
+            "vault": {"address": "0x8888888888888888888888888888888888888888"},
+            "withdrawMarket": {"marketId": "0x" + "bb" * 32},
+            "supplyMarket": {"marketId": market_key},
+        }
+    ]
+    with (
+        patch.object(adapter, "_get_market", new=AsyncMock(return_value=market)),
+        patch.object(adapter, "bundler_multicall", new=AsyncMock()) as mock_multi,
+    ):
+        ok, err = await adapter.borrow_with_jit_liquidity(
+            chain_id=5042, market_unique_key=market_key, qty=10, atomic=True
+        )
+
+    assert ok is False
+    assert "Public allocator not found for chain_id=5042" in err
+    mock_multi.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -551,7 +587,6 @@ async def test_get_all_vaults_formats_current_v1_and_v2_fields(adapter):
     }
     v2 = {
         "address": "0x4444444444444444444444444444444444444444",
-        "type": "MetaMorphoV2",
         "symbol": "v2",
         "name": "Vault V2",
         "listed": True,
@@ -588,7 +623,8 @@ async def test_get_all_vaults_formats_current_v1_and_v2_fields(adapter):
     assert isinstance(vaults, list)
     assert vaults[0]["state"]["all_rewards"] == [reward]
     assert vaults[0]["state"]["incentives"][0]["token"]["price_usd"] == 4.0
-    assert vaults[1]["vault_type"] == "MetaMorphoV2"
+    assert "featured" not in vaults[0]
+    assert "vault_type" not in vaults[1]
     assert vaults[1]["state"]["avg_apy"] == 0.045
     assert vaults[1]["state"]["avg_net_apy_excluding_rewards"] == 0.045
     assert vaults[1]["state"]["share_price"] == 1.01
@@ -736,7 +772,6 @@ async def test_get_all_vaults_drops_incomplete(adapter):
     }
     v2_good = {
         "address": "0x4444444444444444444444444444444444444444",
-        "type": "MetaMorphoV2",
         "symbol": "v2good",
         "listed": True,
         "asset": asset,
@@ -745,7 +780,6 @@ async def test_get_all_vaults_drops_incomplete(adapter):
     }
     v2_bad = {
         "address": "0x4444444444444444444444444444444444444445",
-        "type": "MetaMorphoV2",
         "symbol": "v2bad",
         "listed": True,
         "asset": asset,
