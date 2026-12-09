@@ -12,6 +12,11 @@ Added
    - **Faucet job**: `flop_connect` schedules an hourly `flop-faucet` runner job. It collects the daily Testnet faucet grant, recovers escrow and, because the faucet sends the next grant only after the last one is spent, spends the balance above a 0.3 FLOP fee reserve on small inference turns (at most five sessions a run).
    - **Transactions** are mortal (64 blocks from a finalized checkpoint) and are not signed while the node's finalized head is far from the local clock.
 
+Changed
+
+1. **`wayfinder path init` no longer scaffolds publishing steps into the path**: the generated `skill/instructions.md` and `README.md` describe how to use and build the path, and nothing else. They ship in the bundle and are read by review, where the old "If you need to publish this path" steps (API key, owner wallet, bonded publish) contradicted a read-only path's own summary and held it for review. The leftover applet and Delta Lab browser notes and the example dev URL are gone too. Publishing is documented in the paths skill (`rules/build-and-publish.md`). Existing paths keep their files: delete the publish section from yours before the next upload.
+2. **Paths skill: what to check before you submit**: `rules/security.md` lists the mistakes honest paths are most often held or rejected for: saying the path was reviewed or approved, calling a path read-only when a flag sends data, installing packages at run time, publishing steps in the skill or README, and links to hosts the path doesn't need.
+
 ## [0.11.2] - 2026-11-12
 
 Everything merged from #784 through #867 since `v0.11.1`. Path publishing needs this release: review rejects skill exports built by 0.11.1.

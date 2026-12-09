@@ -25,6 +25,32 @@ from wayfinder_paths.paths.scaffold import init_path
 pytestmark = pytest.mark.usefixtures("published_installed_runtime")
 
 
+def test_path_init_text_has_no_publishing_steps(tmp_path: Path):
+    """The scaffolded skill and README ship in the bundle and are read by
+    review: publishing steps there contradict a read-only path's own summary."""
+    path_dir = tmp_path / "basis-board"
+    init_path(
+        path_dir=path_dir,
+        slug="basis-board",
+        name="Basis Board",
+        version="0.1.0",
+        summary="Test path",
+        primary_kind="monitor",
+    )
+
+    for name in ("README.md", "skill/instructions.md"):
+        text = (path_dir / name).read_text(encoding="utf-8").lower()
+        for banned in (
+            "publish",
+            "wayfinder_api_key",
+            "owner-wallet",
+            "bonded",
+            "applet",
+            "https://",
+        ):
+            assert banned not in text, f"{name} mentions {banned!r}"
+
+
 @pytest.mark.smoke
 def test_path_init_creates_expected_files(tmp_path: Path):
     path_dir = tmp_path / "basis-board"

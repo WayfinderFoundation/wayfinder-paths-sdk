@@ -25,5 +25,5 @@ Use this skill when you are:
 - [rules/applet.md](rules/applet.md) - Applets are retired: don't add one
 - [rules/build-and-publish.md](rules/build-and-publish.md) - `wayfinder path build/publish` + required config/env vars
 - [rules/signals.md](rules/signals.md) - `wayfinder path signal emit` patterns
-- [rules/security.md](rules/security.md) - MVP hosting constraints and safe defaults
+- [rules/security.md](rules/security.md) - Safe defaults, and what to check before you submit a path for review
 - [rules/path-skills.md](rules/path-skills.md) - Defining the skill layer, agent layer, and host-specific exports

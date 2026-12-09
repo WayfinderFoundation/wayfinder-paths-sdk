@@ -99,6 +99,8 @@ host:
 
 Move methodology into `skill/references/` and deterministic logic into `skill/scripts/`.
 
+It ships in the bundle and is read by review, so keep it to how the path is used: no publishing steps, API keys or owner wallets, and no claims the code doesn't match (see [security.md](security.md#before-you-submit)).
+
 ## Agent layer
 
 Each file in `skill/agents/` defines one host-neutral worker role. Keep them leaf-scoped:
