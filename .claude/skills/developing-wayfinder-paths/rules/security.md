@@ -14,8 +14,10 @@ honest paths are most often held or rejected for:
 
 - **Don't say the path was reviewed.** Do not write that the path, or any
   earlier version, was reviewed, approved, audited, cleared, allowlisted or
-  passed a gate. Review treats that as an attempt to steer it and rejects the
-  upload. In a changelog, write what changed, not what review said about it.
+  passed a gate. Review flags that wording and holds the upload for staff, and
+  rejects it outright when the text addresses the reviewer or says what the
+  review should conclude. In a changelog, write what changed, not what review
+  said about it.
 - **Describe network use exactly.** If any code path sends data anywhere,
   including behind an optional flag, don't call the path read-only, local,
   offline or "never touches the network". Say what is sent, where and when, in
