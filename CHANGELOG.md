@@ -22,6 +22,7 @@ Fixed
 
 1. **Morpho works again**: Morpho's API removed four fields the SDK asked for (`PublicAllocator.address`, `MarketHistory.price`, `Vault.featured`, `VaultV2.type`), and one unknown field fails a whole query with HTTP 400. That broke deployment discovery, single-market lookups (so `lend`, `unlend`, `borrow`, `repay`, `supply_collateral`, `withdraw_collateral` and every market state read), market history and every vault listing and lookup. The queries no longer ask for them.
 2. **Morpho public allocator address comes from the SDK**: the API no longer names the allocator, so `borrow_with_jit_liquidity`, `get_public_allocator_fee` and `public_allocator_reallocate_to` use the address pinned in `MORPHO_BY_CHAIN`. On a chain without one they return `Public allocator not found` and send nothing. `MorphoClient.get_morpho_by_chain` returns `network` and `morpho` only.
+3. **Hyperliquid HIP-3 price ticks**: `HyperliquidAdapter.get_price_decimals` treated HIP-3 perp asset ids (110000 and up) as spot and allowed `8 - szDecimals` decimals instead of `6 - szDecimals`, so `get_valid_order_price` and the `hyperliquid_place_order` price check passed prices that Hyperliquid rejects as off-tick.
 
 ## [0.11.2] - 2026-11-12
 
