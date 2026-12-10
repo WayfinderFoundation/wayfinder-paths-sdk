@@ -14,8 +14,14 @@ Added
 
 Changed
 
-1. **`wayfinder path init` no longer scaffolds publishing steps into the path**: the generated `skill/instructions.md` and `README.md` describe how to use and build the path, and nothing else. They ship in the bundle and are read by review, where the old "If you need to publish this path" steps (API key, owner wallet, bonded publish) contradicted a read-only path's own summary and held it for review. The leftover applet and Delta Lab browser notes and the example dev URL are gone too. Publishing is documented in the paths skill (`rules/build-and-publish.md`). Existing paths keep their files: delete the publish section from yours before the next upload.
-2. **Paths skill: what to check before you submit**: `rules/security.md` lists the mistakes honest paths are most often held or rejected for: saying the path was reviewed or approved, calling a path read-only when a flag sends data, installing packages at run time, publishing steps in the skill or README, and links to hosts the path doesn't need.
+1. **Morpho vault rows lose two fields**: `get_all_vaults` and `get_vault_entry` no longer return `featured` (v1 vaults) or `vault_type` (v2 vaults). Morpho's API stopped serving both, and the SDK does not make up a value.
+2. **`wayfinder path init` no longer scaffolds publishing steps into the path**: the generated `skill/instructions.md` and `README.md` describe how to use and build the path, and nothing else. They ship in the bundle and are read by review, where the old "If you need to publish this path" steps (API key, owner wallet, bonded publish) contradicted a read-only path's own summary and held it for review. The leftover applet and Delta Lab browser notes and the example dev URL are gone too. Publishing is documented in the paths skill (`rules/build-and-publish.md`). Existing paths keep their files: delete the publish section from yours before the next upload.
+3. **Paths skill: what to check before you submit**: `rules/security.md` lists the mistakes honest paths are most often held or rejected for: saying the path was reviewed or approved, calling a path read-only when a flag sends data, installing packages at run time, publishing steps in the skill or README, and links to hosts the path doesn't need.
+
+Fixed
+
+1. **Morpho works again**: Morpho's API removed four fields the SDK asked for (`PublicAllocator.address`, `MarketHistory.price`, `Vault.featured`, `VaultV2.type`), and one unknown field fails a whole query with HTTP 400. That broke deployment discovery, single-market lookups (so `lend`, `unlend`, `borrow`, `repay`, `supply_collateral`, `withdraw_collateral` and every market state read), market history and every vault listing and lookup. The queries no longer ask for them.
+2. **Morpho public allocator address comes from the SDK**: the API no longer names the allocator, so `borrow_with_jit_liquidity`, `get_public_allocator_fee` and `public_allocator_reallocate_to` use the address pinned in `MORPHO_BY_CHAIN`. On a chain without one they return `Public allocator not found` and send nothing. `MorphoClient.get_morpho_by_chain` returns `network` and `morpho` only.
 
 ## [0.11.2] - 2026-11-12
 

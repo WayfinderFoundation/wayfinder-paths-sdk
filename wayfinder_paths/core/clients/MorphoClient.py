@@ -177,28 +177,17 @@ class MorphoClient(AsyncClientOwner):
         return False
 
     async def get_morpho_by_chain(self) -> dict[int, dict[str, str]]:
+        # The API no longer serves a public allocator's address (the field was
+        # removed from `PublicAllocator`), so this is core deployments only.
+        # Allocator addresses are pinned in MORPHO_BY_CHAIN.
         query = """
         query Deployments($first: Int!) {
           morphoBlues(first: $first) {
             items { address chain { id network } }
           }
-          publicAllocators(first: $first) {
-            items {
-              address
-              morphoBlue {
-                address
-                chain { id network }
-              }
-            }
-          }
         }
         """
         payload = await self._post(query=query, variables={"first": 1000})
-        items = (
-            (((payload or {}).get("publicAllocators") or {}).get("items") or [])
-            if isinstance(payload, dict)
-            else []
-        )
 
         by_chain: dict[int, dict[str, str]] = {}
         for deployment in ((payload or {}).get("morphoBlues") or {}).get("items") or []:
@@ -208,25 +197,6 @@ class MorphoClient(AsyncClientOwner):
                     "network": str(chain["network"]),
                     "morpho": str(deployment["address"]),
                 }
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            morpho_blue = item.get("morphoBlue") or {}
-            chain = morpho_blue.get("chain") or {}
-            try:
-                chain_id = int(chain.get("id"))
-            except (TypeError, ValueError):
-                continue
-            morpho_addr = morpho_blue.get("address")
-            allocator = item.get("address")
-            network = chain.get("network")
-            if not (morpho_addr and allocator and network):
-                continue
-            by_chain[chain_id] = {
-                "network": str(network),
-                "morpho": str(morpho_addr),
-                "public_allocator": str(allocator),
-            }
 
         if not by_chain:
             logger.warning("Morpho API returned no deployments")
@@ -334,7 +304,6 @@ class MorphoClient(AsyncClientOwner):
             warnings { type level }
             publicAllocatorSharedLiquidity {
               assets
-              publicAllocator { address }
               vault { address symbol }
               withdrawMarket { marketId }
               supplyMarket { marketId }
@@ -422,7 +391,6 @@ class MorphoClient(AsyncClientOwner):
               liquidityAssets { x y }
               borrowAssets { x y }
               supplyAssets { x y }
-              price { x y }
             }
           }
         }
@@ -594,7 +562,6 @@ class MorphoClient(AsyncClientOwner):
               symbol
               name
               listed
-              featured
               warnings { type level }
               asset { address symbol name decimals price { usd } }
               state {
@@ -667,7 +634,6 @@ class MorphoClient(AsyncClientOwner):
             symbol
             name
             listed
-            featured
             warnings { type level }
             asset { address symbol name decimals price { usd } }
             state {
@@ -719,7 +685,6 @@ class MorphoClient(AsyncClientOwner):
           vaultV2s(first: $first, skip: $skip, where: $where) {
             items {
               address
-              type
               symbol
               name
               listed
@@ -789,7 +754,6 @@ class MorphoClient(AsyncClientOwner):
         query VaultV2($address: String!, $chainId: Int!) {
           vaultV2ByAddress(address: $address, chainId: $chainId) {
             address
-            type
             symbol
             name
             listed
