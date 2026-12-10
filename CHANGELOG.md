@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.11.3] - 2026-12-10
+
+Everything merged since `v0.11.2`: #869, #876, #878 and #879. Morpho needs this release: on 0.11.2 its deployment discovery and vault and market reads fail.
+
 Added
 
 1. **FLOP network** (Shells only): `flop_*` MCP tools give the user's agent its own FLOP Testnet account and let it buy inference there. Adds the `substrate-interface` dependency.
