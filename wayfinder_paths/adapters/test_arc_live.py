@@ -98,3 +98,23 @@ async def test_arc_morpho_live_discovery_without_allocator():
         )
         markets = await client.get_all_markets(chain_id=CHAIN, max_pages=2)
         assert any(m["loanAsset"]["address"].lower() == USDC.lower() for m in markets)
+
+
+async def test_morpho_api_accepts_every_client_query():
+    # One field the API has dropped fails a whole query with HTTP 400. An
+    # empty answer is fine here; a refused query is not.
+    async with MorphoClient() as client, asyncio.timeout(120):
+        markets = await client.get_all_markets(chain_id=CHAIN, max_pages=1)
+        market_id = markets[0]["marketId"]
+        market = await client.get_market_by_unique_key(
+            unique_key=market_id, chain_id=CHAIN
+        )
+        assert market["marketId"] == market_id
+        await client.get_market_history(unique_key=market_id, chain_id=CHAIN)
+        await client.get_all_market_positions(user_address=READER, chain_id=CHAIN)
+        for vault in (await client.get_all_vaults(chain_id=CHAIN, max_pages=1))[:1]:
+            await client.get_vault_by_address(address=vault["address"], chain_id=CHAIN)
+        for vault in (await client.get_all_vault_v2s(chain_id=CHAIN, max_pages=1))[:1]:
+            await client.get_vault_v2_by_address(
+                address=vault["address"], chain_id=CHAIN
+            )

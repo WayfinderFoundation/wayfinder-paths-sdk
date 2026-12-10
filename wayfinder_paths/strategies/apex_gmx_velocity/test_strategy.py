@@ -57,7 +57,11 @@ async def _fetch_hl_prices(
                 },
             )
             r.raise_for_status()
-            df = pd.DataFrame(r.json())
+            candles = r.json()
+            if not candles:
+                # Outside what candleSnapshot still serves: no rows, no columns.
+                return pd.DataFrame(columns=["APEX", "GMX"])
+            df = pd.DataFrame(candles)
             df["t"] = pd.to_datetime(df["t"], unit="ms", utc=True)
             df = df.set_index("t")
             series[sym] = df["c"].astype(float).rename(sym)
