@@ -15,6 +15,8 @@ Added
 Changed
 
 1. **Morpho vault rows lose two fields**: `get_all_vaults` and `get_vault_entry` no longer return `featured` (v1 vaults) or `vault_type` (v2 vaults). Morpho's API stopped serving both, and the SDK does not make up a value.
+2. **`wayfinder path init` no longer scaffolds publishing steps into the path**: the generated `skill/instructions.md` and `README.md` describe how to use and build the path, and nothing else. They ship in the bundle and are read by review, where the old "If you need to publish this path" steps (API key, owner wallet, bonded publish) contradicted a read-only path's own summary and held it for review. The leftover applet and Delta Lab browser notes and the example dev URL are gone too. Publishing is documented in the paths skill (`rules/build-and-publish.md`). Existing paths keep their files: delete the publish section from yours before the next upload.
+3. **Paths skill: what to check before you submit**: `rules/security.md` lists the mistakes honest paths are most often held or rejected for: saying the path was reviewed or approved, calling a path read-only when a flag sends data, installing packages at run time, publishing steps in the skill or README, and links to hosts the path doesn't need.
 
 Fixed
 

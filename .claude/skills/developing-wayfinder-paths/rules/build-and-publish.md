@@ -90,6 +90,7 @@ Notes:
 - publishing requires a valid `WAYFINDER_API_KEY` or `config.json -> system.api_key`
 - bonded publishes still require `--owner-wallet`
 - `publish` uploads `bundle.zip`, `source.zip`, and rendered skill exports when the path has a skill
+- every upload is reviewed before it is published; read [security.md](security.md#before-you-submit) first
 
 ## Activate a rendered export
 
