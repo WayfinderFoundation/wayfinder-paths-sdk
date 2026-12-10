@@ -12,9 +12,15 @@ Added
    - **Faucet job**: `flop_connect` schedules an hourly `flop-faucet` runner job. It collects the daily Testnet faucet grant, recovers escrow and, because the faucet sends the next grant only after the last one is spent, spends the balance above a 0.3 FLOP fee reserve on small inference turns (at most five sessions a run).
    - **Transactions** are mortal (64 blocks from a finalized checkpoint) and are not signed while the node's finalized head is far from the local clock.
 
+Changed
+
+1. **Morpho vault rows lose two fields**: `get_all_vaults` and `get_vault_entry` no longer return `featured` (v1 vaults) or `vault_type` (v2 vaults). Morpho's API stopped serving both, and the SDK does not make up a value.
+
 Fixed
 
-1. **Hyperliquid HIP-3 price ticks**: `HyperliquidAdapter.get_price_decimals` treated HIP-3 perp asset ids (110000 and up) as spot and allowed `8 - szDecimals` decimals instead of `6 - szDecimals`, so `get_valid_order_price` and the `hyperliquid_place_order` price check passed prices that Hyperliquid rejects as off-tick.
+1. **Morpho works again**: Morpho's API removed four fields the SDK asked for (`PublicAllocator.address`, `MarketHistory.price`, `Vault.featured`, `VaultV2.type`), and one unknown field fails a whole query with HTTP 400. That broke deployment discovery, single-market lookups (so `lend`, `unlend`, `borrow`, `repay`, `supply_collateral`, `withdraw_collateral` and every market state read), market history and every vault listing and lookup. The queries no longer ask for them.
+2. **Morpho public allocator address comes from the SDK**: the API no longer names the allocator, so `borrow_with_jit_liquidity`, `get_public_allocator_fee` and `public_allocator_reallocate_to` use the address pinned in `MORPHO_BY_CHAIN`. On a chain without one they return `Public allocator not found` and send nothing. `MorphoClient.get_morpho_by_chain` returns `network` and `morpho` only.
+3. **Hyperliquid HIP-3 price ticks**: `HyperliquidAdapter.get_price_decimals` treated HIP-3 perp asset ids (110000 and up) as spot and allowed `8 - szDecimals` decimals instead of `6 - szDecimals`, so `get_valid_order_price` and the `hyperliquid_place_order` price check passed prices that Hyperliquid rejects as off-tick.
 
 ## [0.11.2] - 2026-11-12
 

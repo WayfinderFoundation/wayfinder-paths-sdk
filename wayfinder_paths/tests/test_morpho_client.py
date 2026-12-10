@@ -4,39 +4,17 @@ import httpx
 import pytest
 
 from wayfinder_paths.core.clients.MorphoClient import MorphoClient
-from wayfinder_paths.core.constants.morpho_contracts import MORPHO_BY_CHAIN
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("chain_id", [1, 8453])
-async def test_core_discovery_preserves_existing_public_allocators(
-    chain_id: int,
-) -> None:
-    expected = MORPHO_BY_CHAIN[chain_id]
-    core = {
-        "address": expected["morpho"],
-        "chain": {"id": chain_id, "network": expected["network"]},
-    }
-    payload = {
-        "morphoBlues": {"items": [core]},
-        "publicAllocators": {
-            "items": [{"address": expected["public_allocator"], "morphoBlue": core}]
-        },
-    }
-    async with MorphoClient() as client:
-        with patch.object(client, "_post", AsyncMock(return_value=payload)):
-            assert (await client.get_morpho_by_chain())[chain_id] == expected
-
-
-@pytest.mark.asyncio
-async def test_core_discovery_does_not_require_a_public_allocator():
-    # Arc's live morphoBlues row exists without a publicAllocators row.
+async def test_core_discovery_reads_deployments_only():
+    # Morpho removed `PublicAllocator.address`; asking for it is a 400 that
+    # took core discovery down with it. Arc's row never had an allocator.
     core = "0x34CD04070dD72b14E241112F6d83812Df5Af7fCD"
     payload = {
         "morphoBlues": {
             "items": [{"address": core, "chain": {"id": 5042, "network": "arc"}}]
-        },
-        "publicAllocators": {"items": []},
+        }
     }
     client = MorphoClient()
     with patch.object(client, "_post", AsyncMock(return_value=payload)) as post:
@@ -45,7 +23,52 @@ async def test_core_discovery_does_not_require_a_public_allocator():
             "network": "arc",
             "morpho": core,
         }
-    assert "morphoBlues" in post.await_args.kwargs["query"]
+    query = post.await_args.kwargs["query"]
+    assert "morphoBlues" in query
+    assert "publicAllocators" not in query
+
+
+@pytest.mark.asyncio
+async def test_queries_do_not_ask_for_fields_the_api_removed():
+    # Removed upstream by December 2026: PublicAllocator.address,
+    # MarketHistory.price, Vault.featured and VaultV2.type. One unknown field
+    # fails the whole query with HTTP 400.
+    market = {"marketById": {"marketId": "0x1", "historicalState": {}}}
+    page = {"items": [], "pageInfo": {"count": 0, "countTotal": 0}}
+    payloads = {
+        "marketById": market,
+        "vaults": {"vaults": page},
+        "vaultByAddress": {"vaultByAddress": {"address": "0x2"}},
+        "vaultV2s": {"vaultV2s": page},
+        "vaultV2ByAddress": {"vaultV2ByAddress": {"address": "0x3"}},
+    }
+    sent: list[str] = []
+
+    async def post(*, query: str, variables=None):
+        sent.append(query)
+        root = next(name for name in payloads if f" {name}(" in query)
+        return payloads[root]
+
+    client = MorphoClient()
+    with patch.object(client, "_post", new=post):
+        await client.get_market_by_unique_key(unique_key="0x1", chain_id=8453)
+        await client.get_market_history(unique_key="0x1", chain_id=8453)
+        await client.get_all_vaults(chain_id=8453)
+        await client.get_vault_by_address(address="0x2", chain_id=8453)
+        await client.get_all_vault_v2s(chain_id=8453)
+        await client.get_vault_v2_by_address(address="0x3", chain_id=8453)
+
+    market_query, history_query, vaults, vault, v2s, v2 = sent
+    assert "publicAllocatorSharedLiquidity" in market_query
+    assert "publicAllocator {" not in market_query
+    assert "price { x y }" not in history_query
+    for query in (vaults, vault):
+        assert "featured" not in query
+    for query in (v2s, v2):
+        # `adapters { items { address type } }` and `warnings { type level }`
+        # are other types' fields and still exist.
+        assert "address\n" in query and "\n              type\n" not in query
+        assert "\n            type\n" not in query
 
 
 def _http_400(body: dict) -> MagicMock:

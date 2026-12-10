@@ -81,16 +81,10 @@ class MorphoAdapter(ERC4626VaultMixin, BaseAdapter):
         if cached := self._public_allocator_address_cache.get(cid):
             return cached
 
+        # Constants only: the Morpho API no longer serves this address.
         entry = MORPHO_BY_CHAIN.get(int(chain_id))
         if entry and entry.get("public_allocator"):
             addr = to_checksum_address(str(entry["public_allocator"]))
-            self._public_allocator_address_cache[cid] = addr
-            return addr
-
-        by_chain = await MORPHO_CLIENT.get_morpho_by_chain()
-        api_entry = by_chain.get(int(chain_id)) if isinstance(by_chain, dict) else None
-        if api_entry and api_entry.get("public_allocator"):
-            addr = to_checksum_address(str(api_entry["public_allocator"]))
             self._public_allocator_address_cache[cid] = addr
             return addr
 
@@ -547,7 +541,6 @@ class MorphoAdapter(ERC4626VaultMixin, BaseAdapter):
             "symbol": vault.get("symbol"),
             "name": vault.get("name"),
             "listed": bool(vault.get("listed")),
-            "featured": bool(vault.get("featured")),
             "warnings": vault.get("warnings") or [],
             "asset": {
                 "address": asset.get("address"),
@@ -594,7 +587,6 @@ class MorphoAdapter(ERC4626VaultMixin, BaseAdapter):
             "version": "v2",
             "chainId": int(chain_id),
             "address": vault.get("address"),
-            "vault_type": vault.get("type"),
             "symbol": vault.get("symbol"),
             "name": vault.get("name"),
             "listed": bool(vault.get("listed")),
@@ -1667,18 +1659,21 @@ class MorphoAdapter(ERC4626VaultMixin, BaseAdapter):
 
             needed = qty - liquidity_assets
 
-            # group by (publicAllocator, vault)
-            groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            # A chain has one public allocator. Its address comes from the
+            # SDK's constants: the API no longer names it on these items.
+            allocator_addr = await self._public_allocator_address(
+                chain_id=int(chain_id)
+            )
+
+            groups: dict[str, list[dict[str, Any]]] = {}
             for item in shared_items:
                 vault = (item.get("vault") or {}).get("address")
-                allocator = (item.get("publicAllocator") or {}).get("address")
-                if not (vault and allocator):
+                if not vault:
                     continue
-                key = (str(allocator).lower(), str(vault).lower())
-                groups.setdefault(key, []).append(item)
+                groups.setdefault(str(vault).lower(), []).append(item)
 
             if not groups:
-                return False, "No valid allocator/vault groups found"
+                return False, "No valid vault groups found"
 
             best_key = None
             best_total = 0
@@ -1696,9 +1691,7 @@ class MorphoAdapter(ERC4626VaultMixin, BaseAdapter):
             if best_key is None or best_total <= 0:
                 return False, "No reallocatable liquidity found"
 
-            allocator_addr_lc, vault_addr_lc = best_key
-            allocator_addr = to_checksum_address(allocator_addr_lc)
-            vault_addr = to_checksum_address(vault_addr_lc)
+            vault_addr = to_checksum_address(best_key)
 
             if best_total < needed:
                 return (
