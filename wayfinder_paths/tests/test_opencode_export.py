@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import _pyio
+import io
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -819,3 +822,30 @@ def test_artifact_gate_refuses_paths_outside_the_artifacts_dir(tmp_path: Path):
     )
     assert json.loads(result.stdout) == [False, False, False, False, True]
     assert not (tmp_path / "escape").exists()
+
+
+def test_exports_have_unix_line_endings_when_built_on_windows(
+    tmp_path: Path, monkeypatch
+):
+    # Stand in for Windows: the pure-Python io layer writes os.linesep for
+    # every "\n" in text mode, as the C one does there.
+    monkeypatch.setattr(os, "linesep", "\r\n")
+    monkeypatch.setattr(io, "open", _pyio.open)
+    probe = tmp_path / "probe.txt"
+    probe.write_text("a\nb\n", encoding="utf-8")
+    assert probe.read_bytes() == b"a\r\nb\r\n"
+
+    path_dir = _make_pipeline_path(tmp_path)
+    report = render_skill_exports(path_dir=path_dir, hosts=["opencode", "claude"])
+
+    for host in ("opencode", "claude"):
+        export_dir = report.exports[host].export_dir
+        generated = [
+            *export_dir.rglob("scripts/wf_*.py"),
+            *export_dir.rglob(".opencode/plugins/*.ts"),
+            *export_dir.rglob(".opencode/tools/*.ts"),
+            *export_dir.rglob("SKILL.md"),
+        ]
+        assert generated
+        for file in generated:
+            assert b"\r" not in file.read_bytes(), file.relative_to(export_dir)

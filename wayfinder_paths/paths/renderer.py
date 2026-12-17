@@ -83,8 +83,10 @@ def _ensure_parent(path: Path) -> None:
 
 
 def _write_text(path: Path, content: str) -> None:
+    # Bytes, not text mode: text mode on Windows turns every "\n" into "\r\n",
+    # and an export has to be the same files whichever platform built it.
     _ensure_parent(path)
-    path.write_text(content.rstrip() + "\n", encoding="utf-8")
+    path.write_bytes((content.rstrip() + "\n").encode("utf-8"))
 
 
 def _ensure_safe_copy_source(path: Path) -> None:
